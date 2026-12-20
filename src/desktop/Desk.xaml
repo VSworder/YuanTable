@@ -1,0 +1,42 @@
+<UserControl x:Class="YuanTable.Desk"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Foreground="{StaticResource Ink}" FontFamily="Microsoft YaHei UI" FontSize="13">
+  <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Stroke}" BorderThickness="1">
+    <Grid>
+      <Path x:Name="Tab" HorizontalAlignment="Right" VerticalAlignment="Top" Data="M0,0 H13 V13 Z"/>
+      <StackPanel Margin="20,18,20,16">
+        <DockPanel LastChildFill="False">
+          <Grid Width="32" Height="32" Margin="0,0,12,0">
+            <Path x:Name="Emblem" Data="M0,0 H32 V24 L24,32 H0 Z"/>
+            <TextBlock x:Name="Letter" Foreground="#102027" TextAlignment="Center" FontFamily="Consolas" FontSize="18" FontWeight="Bold"/>
+          </Grid>
+          <TextBlock x:Name="Title" FontWeight="SemiBold" FontSize="17"/>
+          <TextBlock x:Name="Badge" DockPanel.Dock="Right" FontWeight="SemiBold"/>
+        </DockPanel>
+        <TextBox x:Name="Prompt" Height="70" Margin="0,16,0,12" Background="#141A1F" BorderBrush="#39434B"
+            Foreground="{StaticResource Ink}" CaretBrush="{StaticResource Mint}" FontSize="14"
+            Padding="10,9" TextWrapping="Wrap" AcceptsReturn="True" MaxLength="500"
+            VerticalScrollBarVisibility="Auto" AutomationProperties.Name="模拟任务内容"/>
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="116"/><ColumnDefinition Width="10"/>
+            <ColumnDefinition Width="*"/><ColumnDefinition Width="10"/><ColumnDefinition Width="104"/>
+          </Grid.ColumnDefinitions>
+          <ComboBox x:Name="Session" AutomationProperties.Name="模拟会话" ToolTip="两张桌选择同一会话时将串行执行"/>
+          <ComboBox x:Name="Scenario" Grid.Column="2" AutomationProperties.Name="运行场景"/>
+          <Button x:Name="Send" Grid.Column="4" Style="{StaticResource Primary}" Content="发起任务" Click="Submit"/>
+        </Grid>
+        <Border Margin="0,17,0,0" BorderBrush="{StaticResource Stroke}" BorderThickness="0,1,0,0" Padding="0,13,0,0">
+          <DockPanel Height="34">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+              <Button x:Name="Reject" Visibility="Collapsed" Click="Decline" Padding="12,0" Margin="6,0,0,0" Content="拒绝"/>
+              <Button x:Name="Action" Visibility="Collapsed" Click="Handle" Padding="12,0" Margin="6,0,0,0"/>
+            </StackPanel>
+            <TextBlock x:Name="Detail" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}"/>
+          </DockPanel>
+        </Border>
+      </StackPanel>
+    </Grid>
+  </Border>
+</UserControl>

@@ -1,0 +1,148 @@
+<Window x:Class="YuanTable.AccessWindow" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="本机接入 · YuanTable" Width="790" Height="656" MinWidth="620" MinHeight="450"
+    WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+    FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="{StaticResource Ink}" Background="#14191E"
+    Loaded="OnReady" PreviewKeyDown="OnKey">
+  <Window.Resources>
+    <Style TargetType="TextBox">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="Background" Value="#14191E"/>
+      <Setter Property="BorderBrush" Value="#414B54"/>
+      <Setter Property="SelectionBrush" Value="#338C89"/>
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="Padding" Value="9,5"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Information" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+      <Setter Property="VerticalContentAlignment" Value="Top"/>
+    </Style>
+    <Style x:Key="EngineTitle" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+      <Setter Property="FontSize" Value="15"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,12,0"/>
+    </Style>
+  </Window.Resources>
+  <Grid>
+    <Grid x:Name="Page">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,0,1" Padding="22,14">
+        <DockPanel>
+          <Button x:Name="Refresh" DockPanel.Dock="Right" Content="重新检测" Margin="16,0,0,0" Click="RefreshClicked"
+                  ToolTip="只读检查程序、会话索引和组件连接状态"/>
+          <StackPanel>
+            <TextBlock Text="本机接入" FontSize="19" FontWeight="SemiBold"/>
+            <TextBlock Text="打开时只做检测。只用 Codex 可以跳过，稍后也能回来设置。"
+                       Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel x:Name="Settings" Margin="22,15,22,18" IsEnabled="False">
+          <DockPanel>
+            <TextBlock Text="Codex" Style="{StaticResource EngineTitle}"/>
+            <TextBlock x:Name="CodexState" TextWrapping="Wrap"/>
+          </DockPanel>
+          <DockPanel Margin="0,7,0,16">
+            <Button x:Name="AutoCodex" DockPanel.Dock="Right" Content="恢复自动" Tag="codex" Margin="7,0,0,0" Click="AutoClicked"/>
+            <Button DockPanel.Dock="Right" Content="选择程序…" Tag="codex" Margin="9,0,0,0" Click="BrowseClicked"/>
+            <TextBox x:Name="CodexPath" AutomationProperties.Name="Codex 程序路径"/>
+          </DockPanel>
+          <DockPanel>
+            <TextBlock Text="Antigravity App" Style="{StaticResource EngineTitle}"/>
+            <TextBlock x:Name="AgyState" TextWrapping="Wrap"/>
+          </DockPanel>
+          <DockPanel Margin="0,7,0,12">
+            <Button x:Name="AutoAgy" DockPanel.Dock="Right" Content="恢复自动" Tag="agy" Margin="7,0,0,0" Click="AutoClicked"/>
+            <Button DockPanel.Dock="Right" Content="选择程序…" Tag="agy" Margin="9,0,0,0" Click="BrowseClicked"/>
+            <TextBox x:Name="AgyPath" AutomationProperties.Name="Antigravity language_server 程序路径"/>
+          </DockPanel>
+          <DockPanel>
+            <Button x:Name="Save" Content="保存路径" DockPanel.Dock="Right" Click="SaveClicked" Margin="8,0,0,0"/>
+            <Button x:Name="Undo" Content="撤销选择" DockPanel.Dock="Right" Click="UndoClicked" Margin="10,0,0,0"/>
+            <TextBlock x:Name="PathHint" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+          </DockPanel>
+          <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Stroke}" BorderThickness="1"
+                  Margin="0,17,0,12" Padding="15,13,15,14">
+            <StackPanel>
+              <DockPanel>
+                <TextBlock Text="反重力后台组件 · Sidecar" Style="{StaticResource EngineTitle}"/>
+                <TextBlock x:Name="Connection" TextWrapping="Wrap" HorizontalAlignment="Right"/>
+              </DockPanel>
+              <TextBlock Text="接续反重力原会话需要另装本机组件，由 Antigravity App 启动。选择操作后先查看变更，再确认。"
+                         Foreground="{StaticResource Muted}" Margin="0,7,0,0" TextWrapping="Wrap"/>
+              <TextBlock x:Name="ComponentState" Margin="0,9,0,0" TextWrapping="Wrap"/>
+              <TextBlock x:Name="ComponentPath" Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
+              <TextBox x:Name="Problem" Style="{StaticResource Information}" Foreground="#EDBB82" MaxHeight="68"
+                       Margin="0,6,0,0" Visibility="Collapsed" AutomationProperties.Name="组件检测问题"/>
+              <WrapPanel Margin="0,7,0,0">
+                <Button x:Name="Enable" Content="安装并启用…" Tag="enable" Click="ReviewClicked" Margin="0,5,8,0"/>
+                <Button x:Name="Disable" Content="停用…" Tag="disable" Click="ReviewClicked" Margin="0,5,8,0"/>
+                <Button x:Name="Uninstall" Content="卸载…" Tag="uninstall" Click="ReviewClicked" Margin="0,5,0,0"/>
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+          <Border x:Name="HookPanel" Visibility="Collapsed" Background="{StaticResource Panel}"
+                  BorderBrush="{StaticResource Stroke}" BorderThickness="1" Margin="0,0,0,12" Padding="15,13,15,14">
+            <StackPanel>
+              <TextBlock Text="执行提醒、写前检查与审批 · 可选钩子" Style="{StaticResource EngineTitle}"/>
+              <TextBlock Text="每个引擎单独确认，独立于 Sidecar。除过程提醒和收尾核对外，开启协作编辑的任务会在写入前检查编辑权。私聊不受管。"
+                         Foreground="{StaticResource Muted}" Margin="0,7,0,0" TextWrapping="Wrap"/>
+              <TextBlock Text="Codex 圆桌审批需要 PermissionRequest，派发任务时单独开启。登记后请在原程序核对信任与加载状态。"
+                         Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+              <ItemsControl x:Name="HookRows">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <DockPanel Margin="0,10,0,0">
+                      <Button x:Name="HookAction" DockPanel.Dock="Right" Margin="10,0,0,0" Click="ReviewClicked"
+                              IsEnabled="{Binding CanChange}" Tag="{Binding Action}" Content="{Binding Label}"
+                              AutomationProperties.Name="{Binding ActionName}"/>
+                      <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="HookSummary" Text="{Binding Summary}" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding Problem}" Foreground="#EDBB82" TextWrapping="Wrap"
+                                   Visibility="{Binding ProblemVisibility}"/>
+                        <TextBlock Text="{Binding ConfigFile}" ToolTip="{Binding ConfigFile}" TextTrimming="CharacterEllipsis"
+                                   Foreground="{StaticResource Muted}" FontSize="12" Margin="0,2,0,0"/>
+                      </StackPanel>
+                    </DockPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+          <Button x:Name="ToggleInfo" HorizontalAlignment="Left" Height="28" Padding="9,0" Click="ToggleClicked" Content="查看检测路径"/>
+          <TextBox x:Name="Locations" Style="{StaticResource Information}" Margin="0,11,0,0"
+                   Foreground="{StaticResource Muted}" Visibility="Collapsed" AutomationProperties.Name="各项检测路径"/>
+        </StackPanel>
+      </ScrollViewer>
+      <Border Grid.Row="2" Background="{StaticResource Panel}" BorderBrush="{StaticResource Stroke}" BorderThickness="0,1,0,0" Padding="22,13">
+        <DockPanel>
+          <Button x:Name="Done" Content="跳过" Style="{StaticResource Primary}" Click="DoneClicked" DockPanel.Dock="Right" MinWidth="92" Margin="15,0,0,0"/>
+          <TextBox x:Name="Result" Style="{StaticResource Information}" MaxHeight="80" VerticalAlignment="Center"
+                   AutomationProperties.Name="当前操作结果"/>
+        </DockPanel>
+      </Border>
+    </Grid>
+    <Grid x:Name="Review" Background="#14191E" Visibility="Collapsed" Margin="22,17" KeyboardNavigation.TabNavigation="Cycle">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <TextBlock x:Name="ReviewTitle" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,13"/>
+      <TextBox Grid.Row="1" x:Name="Detail" Background="{StaticResource Panel}" AutomationProperties.Name="本次接入变更详情"
+               VerticalContentAlignment="Top" TextWrapping="Wrap" Padding="16,13" VerticalScrollBarVisibility="Auto"/>
+      <DockPanel Grid.Row="2" Margin="0,16,0,0">
+        <Button x:Name="Confirm" DockPanel.Dock="Right" Click="ConfirmClicked" Margin="10,0,0,0"/>
+        <Button x:Name="Cancel" Content="返回" DockPanel.Dock="Right" Click="CancelClicked" Margin="8,0,0,0"/>
+        <TextBlock Text="仅确认本次操作" TextWrapping="Wrap" Foreground="#EDBB82"/>
+      </DockPanel>
+    </Grid>
+  </Grid>
+</Window>

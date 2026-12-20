@@ -1,0 +1,261 @@
+<UserControl x:Class="YuanTable.RoundWorkPanel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="clr-namespace:YuanTable"
+    Background="#CC10151A" Foreground="{StaticResource Ink}" Focusable="True"
+    KeyboardNavigation.TabNavigation="Cycle" PreviewKeyDown="PanelKeyDown">
+  <UserControl.Resources>
+    <Style TargetType="RadioButton">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="Frame" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Padding="13,10">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter Property="Foreground" Value="{StaticResource Mint}"/>
+                <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Mint}"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Frame" Property="Background" Value="#2C343C"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Frame" Property="Background" Value="#283F44"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ListBox">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+      <Setter Property="ItemContainerStyle">
+        <Setter.Value>
+          <Style TargetType="ListBoxItem">
+            <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="ListBoxItem">
+                  <Border x:Name="Frame" Background="Transparent" BorderThickness="3,0,0,0"
+                          BorderBrush="Transparent" Padding="10,9,8,9">
+                    <ContentPresenter/>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True">
+                      <Setter TargetName="Frame" Property="Background" Value="#242F37"/>
+                    </Trigger>
+                    <Trigger Property="IsSelected" Value="True">
+                      <Setter TargetName="Frame" Property="Background" Value="#203939"/>
+                      <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Mint}"/>
+                    </Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Caption" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+      <Setter Property="Margin" Value="0,12,0,6"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#14191E"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource Mint}"/>
+      <Setter Property="BorderBrush" Value="#414B54"/>
+      <Setter Property="Padding" Value="9,6"/>
+      <Setter Property="MinHeight" Value="33"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+    </Style>
+    <Style x:Key="Plain" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="MinHeight" Value="0"/>
+    </Style>
+    <DataTemplate x:Key="DetailRow">
+      <StackPanel>
+        <DockPanel Margin="0,13,0,6">
+          <Button DockPanel.Dock="Right" Visibility="{Binding Link}" Content="回到原话" Height="24" Padding="8,0"
+                  Tag="{Binding Number}" Click="JumpClicked"/>
+          <TextBlock Text="{Binding Label}" Foreground="{StaticResource Mint}" TextWrapping="Wrap"/>
+        </DockPanel>
+        <local:MessageBody TextElement.FontSize="13" PlainText="{Binding PlainText,Mode=OneWay}" Text="{Binding Text,Mode=OneWay}"/>
+      </StackPanel>
+    </DataTemplate>
+  </UserControl.Resources>
+  <Border Background="#151B20" BorderBrush="#414B54" BorderThickness="1" Margin="20,56,20,16" MaxWidth="1060">
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="55"/><RowDefinition/><RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+      <Border Background="{StaticResource Panel}" BorderThickness="0,0,0,1" BorderBrush="{StaticResource Stroke}" Padding="16,0">
+        <DockPanel>
+          <Button DockPanel.Dock="Right" Content="返回圆桌" Height="29" Click="BackClicked" ToolTip="Esc"/>
+          <TextBlock DockPanel.Dock="Right" x:Name="WorkMode" Foreground="{StaticResource Mint}" Margin="14,0,17,0"/>
+          <StackPanel Orientation="Horizontal">
+            <RadioButton x:Name="BoardTab" Tag="board" Content="决定板" Checked="TabChanged"/>
+            <RadioButton x:Name="TaskTab" Tag="task" Content="执行记录" Checked="TabChanged"/>
+            <RadioButton x:Name="ProgressTab" Tag="progress" Content="工作公示" Checked="TabChanged"/>
+            <RadioButton x:Name="RequestTab" Tag="requests" Content="协作请求" Checked="TabChanged"/>
+            <RadioButton x:Name="EditTab" Tag="edits" Content="编辑权" Checked="TabChanged"/>
+          </StackPanel>
+          <TextBlock x:Name="TableName" TextTrimming="CharacterEllipsis" Margin="20,0,0,0" Foreground="{StaticResource Muted}"/>
+        </DockPanel>
+      </Border>
+      <Grid Grid.Row="1">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="236"/><ColumnDefinition/></Grid.ColumnDefinitions>
+        <Border BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,1,0" Background="#191F25">
+          <DockPanel>
+            <Button x:Name="NewItem" DockPanel.Dock="Top" Margin="13,15,13,13" Click="NewClicked"/>
+            <TextBlock x:Name="EmptyList" Text="暂时没有记录" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="15,8"/>
+            <ListBox x:Name="Entries" SelectionChanged="EntryChanged" AutomationProperties.Name="本桌记录">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel ToolTip="{Binding Caption}">
+                    <TextBlock Text="{Binding Heading}" Foreground="{StaticResource Mint}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding Caption}" TextTrimming="CharacterEllipsis" Margin="0,6,0,4"/>
+                    <TextBlock Text="{Binding Detail}" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}" FontSize="12"/>
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </DockPanel>
+        </Border>
+        <ScrollViewer x:Name="Sheet" Grid.Column="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Margin="23,18,23,23">
+            <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/>
+            <TextBlock x:Name="Subheading" Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,6,0,5"/>
+            <TextBlock x:Name="CycleWarning" Visibility="Collapsed" Foreground="#EDBB82" TextWrapping="Wrap" Margin="0,6,0,0"
+                       Text="检测到循环等待。请核对相关席位的依赖，安排一方先交付或调整分工。"/>
+            <StackPanel x:Name="Form">
+              <Grid x:Name="Assignees">
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                <StackPanel x:Name="FromSection" Margin="0,0,12,0">
+                  <TextBlock Text="请求方" Style="{StaticResource Caption}"/>
+                  <ComboBox x:Name="FromSeat" AutomationProperties.Name="请求方" SelectionChanged="FromChanged"/>
+                </StackPanel>
+                <StackPanel x:Name="ToSection" Grid.Column="1">
+                  <TextBlock Text="执行席" Style="{StaticResource Caption}"/>
+                  <ComboBox x:Name="ToSeat" AutomationProperties.Name="执行席" SelectionChanged="ToChanged"/>
+                </StackPanel>
+              </Grid>
+              <TextBlock x:Name="Workspace" Foreground="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12" Margin="0,5,0,0"/>
+              <TextBlock x:Name="SeatReset" Visibility="Collapsed" Foreground="#EDBB82" TextWrapping="Wrap" Margin="0,6,0,0"
+                         Text="换席时已清除目标仓库和圆桌审批。请重新核对任务范围和协作设置。"/>
+              <StackPanel x:Name="SourceSection">
+                <TextBlock x:Name="SourceLabel" Style="{StaticResource Caption}"/>
+                <Border Background="#14191E" BorderBrush="#414B54" BorderThickness="1">
+                  <ListBox x:Name="Sources" SelectionChanged="SourceChanged" Height="121" AutomationProperties.Name="原话出处">
+                    <ListBox.ItemTemplate>
+                      <DataTemplate>
+                        <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"/>
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                </Border>
+                <TextBlock x:Name="Picked" Foreground="{StaticResource Mint}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                <TextBox x:Name="Excerpt" Style="{StaticResource Plain}" MaxHeight="102" Margin="0,4,0,0"/>
+              </StackPanel>
+              <TextBlock x:Name="GoalLabel" Style="{StaticResource Caption}"/>
+              <TextBox x:Name="Goal" AcceptsReturn="True" Height="68" AutomationProperties.Name="决定或目标"/>
+              <StackPanel x:Name="WorkFields">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                  <TextBlock x:Name="ScopeLabel" Style="{StaticResource Caption}"/>
+                  <TextBox x:Name="Scope" Grid.Row="1" AcceptsReturn="True" Height="76" AutomationProperties.Name="范围"/>
+                  <TextBlock Grid.Column="2" Text="验收条件" Style="{StaticResource Caption}"/>
+                  <TextBox x:Name="Acceptance" Grid.Row="1" Grid.Column="2" AcceptsReturn="True" MaxLength="800" Height="76" AutomationProperties.Name="验收条件"/>
+                </Grid>
+                <DockPanel x:Name="LimitRow" Margin="0,12,0,2" LastChildFill="False">
+                  <TextBlock Text="调用上限" Foreground="{StaticResource Muted}" Margin="0,0,10,0"/>
+                  <TextBox x:Name="Limit" Width="62" MaxLength="3" AutomationProperties.Name="请求调用上限"/>
+                  <TextBlock Text="派发、回传和返修共用" Foreground="{StaticResource Muted}" Margin="12,0,0,0"/>
+                </DockPanel>
+              </StackPanel>
+            </StackPanel>
+            <ItemsControl x:Name="Rows" ItemTemplate="{StaticResource DetailRow}"/>
+            <StackPanel x:Name="EditSection" Visibility="Collapsed" Margin="0,16,0,2">
+              <Border Height="1" Background="{StaticResource Stroke}" Margin="0,0,0,14"/>
+              <DockPanel>
+                <TextBlock Text="协作编辑" Foreground="{StaticResource Muted}" Margin="0,0,12,0"/>
+                <ComboBox x:Name="EditPolicy" AutomationProperties.Name="协作编辑" SelectedIndex="0"
+                          SelectionChanged="EditPolicyChanged">
+                  <ComboBoxItem Content="关闭　·　同工作区仅一席写入"/>
+                  <ComboBoxItem Content="常规　·　检查可识别的文件写入"/>
+                  <ComboBoxItem Content="严格　·　拦截写入范围不明的脚本"/>
+                </ComboBox>
+              </DockPanel>
+              <StackPanel x:Name="RepoSection" Visibility="Collapsed">
+                <TextBlock Text="目标仓库　·　留空使用原会话目录" Style="{StaticResource Caption}"/>
+                <DockPanel>
+                  <Button DockPanel.Dock="Right" x:Name="BrowseRepo" Click="BrowseRepoClicked" Content="浏览…"
+                          AutomationProperties.Name="选择目标仓库" Margin="10,0,0,0" VerticalAlignment="Top" MinHeight="33"/>
+                  <TextBox x:Name="TargetRepo" MaxHeight="80" AutomationProperties.Name="目标仓库"
+                           ToolTip="填写本机 Git 仓库根目录的绝对路径，或留空使用原会话目录。"/>
+                </DockPanel>
+                <TextBlock x:Name="RepoOrigin" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12"
+                           Margin="0,6,0,0"/>
+              </StackPanel>
+              <TextBlock x:Name="EditHint" FontSize="12" Foreground="{StaticResource Muted}"
+                         TextWrapping="Wrap" Margin="0,6,0,0"/>
+              <CheckBox x:Name="NativeReview" Content="在圆桌审批　·　仅本次任务" Margin="0,12,0,0"
+                        Foreground="{StaticResource Ink}" VerticalContentAlignment="Center"/>
+              <TextBlock Text="由你逐条决定。无法核实的操作请回原窗口处理。"
+                         FontSize="12" Foreground="{StaticResource Muted}" Margin="18,4,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+            <StackPanel x:Name="CopySection" Visibility="Collapsed">
+              <TextBlock x:Name="CopyTarget" Style="{StaticResource Caption}"/>
+              <TextBox x:Name="Destination" MaxLength="512" AutomationProperties.Name="请求方工作区内的新文件路径"/>
+            </StackPanel>
+            <StackPanel x:Name="RevisionSection" Visibility="Collapsed">
+              <TextBlock Text="返修或澄清意见" Style="{StaticResource Caption}"/>
+              <TextBox x:Name="Feedback" AcceptsReturn="True" Height="58" MaxLength="800" AutomationProperties.Name="返修或澄清意见"/>
+              <Button x:Name="Revise" Content="登记返修" Click="ReviseClicked" HorizontalAlignment="Left" Margin="0,10,0,0"/>
+            </StackPanel>
+            <Button x:Name="HistoryToggle" Visibility="Collapsed" Click="HistoryClicked" HorizontalAlignment="Left"
+                    Margin="0,18,0,0" Height="28" Padding="10,0" Foreground="{StaticResource Muted}"/>
+            <ItemsControl x:Name="HistoryRows" ItemTemplate="{StaticResource DetailRow}"/>
+          </StackPanel>
+        </ScrollViewer>
+      </Grid>
+      <Border Grid.Row="2" Background="{StaticResource Panel}" BorderBrush="{StaticResource Stroke}" BorderThickness="0,1,0,0" Padding="15,12">
+        <DockPanel>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="CancelRequest" Content="取消请求" Click="CancelClicked" Margin="10,0,0,0"/>
+            <Button x:Name="SwitchMode" Content="切换到执行" Style="{StaticResource Primary}" Click="SwitchClicked" Margin="10,0,0,0"/>
+            <Button x:Name="DecisionGoal" Content="转为执行目标" Visibility="Collapsed" Click="DecisionGoalClicked" Margin="10,0,0,0" ToolTip="带入可编辑的目标，不会直接派发"/>
+            <Button x:Name="Submit" Style="{StaticResource Primary}" Click="SubmitClicked" Margin="10,0,0,0"/>
+          </StackPanel>
+          <TextBox x:Name="Notice" IsReadOnly="True" Style="{StaticResource Plain}" TextWrapping="Wrap"
+                   VerticalAlignment="Center" Foreground="{StaticResource Muted}" MaxHeight="70"/>
+        </DockPanel>
+      </Border>
+      <Grid x:Name="Confirmation" Grid.RowSpan="3" Background="#CC10151A" Visibility="Collapsed"
+            KeyboardNavigation.TabNavigation="Cycle">
+        <Border MaxWidth="650" Margin="36" Padding="22" Background="{StaticResource Panel}" BorderBrush="#414B54" BorderThickness="1">
+          <DockPanel>
+            <TextBlock x:Name="ConfirmHeading" DockPanel.Dock="Top" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,14"/>
+            <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+              <Button x:Name="Reject" Content="返回" Click="RejectClicked" Margin="0,0,10,0"/>
+              <Button x:Name="ConfirmLocal" Style="{StaticResource Primary}" Click="ConfirmClicked"/>
+            </StackPanel>
+            <TextBox x:Name="ConfirmBody" Style="{StaticResource Plain}" IsReadOnly="True"/>
+          </DockPanel>
+        </Border>
+      </Grid>
+    </Grid>
+  </Border>
+</UserControl>

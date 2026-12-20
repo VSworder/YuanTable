@@ -1,0 +1,135 @@
+<Window x:Class="YuanTable.MemberWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="通讯录 · YuanTable" Background="#151A20" Foreground="{StaticResource Ink}"
+        FontFamily="Microsoft YaHei UI" FontSize="14" WindowStartupLocation="CenterOwner"
+        Width="900" Height="670" MinWidth="720" MinHeight="480" ShowInTaskbar="False">
+  <Window.Resources>
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#12171C"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Stroke}"/>
+      <Setter Property="Padding" Value="8,6"/>
+      <Setter Property="CaretBrush" Value="White"/>
+    </Style>
+    <Style TargetType="ListBoxItem">
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Border Background="{TemplateBinding Background}" Padding="12,9">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#2A333E"/></Trigger>
+              <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#234441"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="Expander">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="Margin" Value="0,14,0,0"/>
+    </Style>
+  </Window.Resources>
+  <DockPanel Margin="20">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,16">
+      <Button DockPanel.Dock="Right" Content="完成" IsCancel="True" Padding="18,0"/>
+      <TextBlock x:Name="Heading" FontSize="19" FontWeight="SemiBold" Foreground="{StaticResource Mint}"/>
+    </DockPanel>
+    <TextBlock x:Name="Notice" DockPanel.Dock="Bottom" Margin="0,12,0,0" TextWrapping="Wrap" Foreground="SandyBrown"/>
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="0.95*"/><ColumnDefinition Width="20"/><ColumnDefinition Width="1.05*"/></Grid.ColumnDefinitions>
+      <DockPanel>
+        <ComboBox x:Name="Scope" DockPanel.Dock="Top" Height="34" AutomationProperties.Name="会话范围"/>
+        <TextBlock Text="按姓名、职责、标题、引擎、工作区或编号查找" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,10,0,5"/>
+        <TextBox x:Name="Query" DockPanel.Dock="Top" AutomationProperties.Name="查找联系人"/>
+        <Expander Header="粘贴一句原话定位" DockPanel.Dock="Top">
+          <StackPanel Margin="0,8,0,2">
+            <TextBlock Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap"
+              Text="只查下方候选最近的本地对话，每条最多读 2 MB。不上传、不另存片段。"/>
+            <TextBox x:Name="Phrase" MaxLength="256" Margin="0,8" AutomationProperties.Name="原话片段"/>
+            <WrapPanel>
+              <Button x:Name="FindPhrase" Click="FindClicked"/>
+              <Button x:Name="ClearHits" Content="清除结果" Click="ClearHitsClicked" Margin="6,0,0,0"/>
+            </WrapPanel>
+            <TextBlock x:Name="HitSummary" Foreground="{StaticResource Mint}" TextWrapping="Wrap" Margin="0,7,0,0"/>
+          </StackPanel>
+        </Expander>
+        <TextBlock x:Name="ListNote" DockPanel.Dock="Top" Margin="0,12,0,6" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+        <ListBox x:Name="Rows" Background="{StaticResource Panel}" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                 AutomationProperties.Name="候选原会话" SelectionChanged="Selected">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <StackPanel ToolTip="{Binding Detail}">
+                <TextBlock Text="{Binding Caption}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="{Binding Sub}" Foreground="{Binding Color}" TextTrimming="CharacterEllipsis" FontSize="12" Margin="0,5,0,0"/>
+              </StackPanel>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </DockPanel>
+      <Border Grid.Column="2" Background="{StaticResource Panel}" Padding="18,14">
+        <DockPanel>
+          <DockPanel x:Name="Changing" DockPanel.Dock="Top" Margin="0,0,0,12">
+            <Button Content="取消换绑" DockPanel.Dock="Right" Click="CancelChangeClicked"/>
+            <TextBlock x:Name="ChangingTitle" TextWrapping="Wrap" Foreground="{StaticResource Mint}" Margin="0,0,12,0"/>
+          </DockPanel>
+          <TextBlock x:Name="Empty" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="Details">
+              <TextBlock x:Name="IdentityTitle" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/>
+              <TextBlock x:Name="IdentityDetails" Margin="0,7,0,0" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+              <TextBlock x:Name="RoleInfo" Margin="0,6,0,0" Foreground="{StaticResource Mint}" TextWrapping="Wrap"/>
+              <Expander x:Name="Previous" Header="历任会话">
+                <TextBlock x:Name="FormerInfo" Margin="0,8,0,0" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+              </Expander>
+              <StackPanel x:Name="AliasPanel" Margin="0,14,0,0">
+                <TextBlock x:Name="AliasHint" Margin="0,0,0,6"/>
+                <TextBox x:Name="Alias" MaxLength="24" AutomationProperties.Name="本桌备注"/>
+              </StackPanel>
+              <StackPanel x:Name="HistoryPanel" Margin="0,14,0,0">
+                <TextBlock Text="可补收的本桌历史" Margin="0,0,0,6"/>
+                <ComboBox x:Name="HistoryScope" Height="34" AutomationProperties.Name="补收范围"/>
+                <TextBox x:Name="Numbers" MaxLength="100" Margin="0,6,0,0" AutomationProperties.Name="指定原话编号"/>
+                <TextBlock Margin="0,6,0,0" Foreground="{StaticResource Muted}" TextWrapping="Wrap"
+                           Text="只影响以后发送时的未读范围。其他桌默认从换绑后开始，不转交旧权限或回执。"/>
+              </StackPanel>
+              <WrapPanel Margin="0,14,0,0">
+                <Button x:Name="Invite" Style="{StaticResource Primary}" Click="InviteClicked" Margin="0,0,6,6"/>
+                <Button x:Name="Attach" Content="关联已有身份牌" Click="AttachClicked" Margin="0,0,6,6"/>
+                <Button x:Name="Change" Content="换绑会话" Click="ChangeClicked" Margin="0,0,6,6"/>
+                <Button x:Name="Leave" Content="移出本桌" Click="LeaveClicked" Margin="0,0,6,6"/>
+              </WrapPanel>
+              <Expander x:Name="Profile">
+                <StackPanel Margin="0,10,0,0">
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Width="70" Margin="10,0,0,0">
+                      <TextBlock Text="头像文字" Margin="0,0,0,6"/>
+                      <TextBox x:Name="Avatar" MaxLength="4" AutomationProperties.Name="头像文字"/>
+                    </StackPanel>
+                    <StackPanel>
+                      <TextBlock Text="通讯录名称" Margin="0,0,0,6"/>
+                      <TextBox x:Name="Nick" MaxLength="24" AutomationProperties.Name="通讯录名称"/>
+                    </StackPanel>
+                  </DockPanel>
+                  <TextBlock Text="职责（选填）" Margin="0,10,0,6"/>
+                  <TextBox x:Name="Role" MaxLength="80" AutomationProperties.Name="职责"/>
+                  <WrapPanel Margin="0,12,0,2">
+                    <Button x:Name="Save" Click="SaveClicked" Margin="0,0,8,6" Content="核对身份牌"/>
+                    <Button x:Name="DeleteCard" Click="DeleteCardClicked" Margin="0,0,0,6" Content="删除身份牌"
+                            Foreground="#FFA997" Visibility="Collapsed"
+                            ToolTip="核对所有关联圆桌。保留席位、当前称呼、原会话和历史记录。"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Expander>
+            </StackPanel>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>

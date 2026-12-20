@@ -1,0 +1,96 @@
+<Window x:Class="YuanTable.BatchWindow" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Git 批次" Width="910" Height="640" MinWidth="660" MinHeight="520"
+    WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+    FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="{StaticResource Ink}" Background="#14191E">
+  <Window.Resources>
+    <Style TargetType="TextBox">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="Background" Value="#1B2229"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Stroke}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource Mint}"/>
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+    </Style>
+  </Window.Resources>
+  <Grid x:Name="Panel" Margin="22,18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+      <RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <DockPanel Height="28">
+      <Button x:Name="Archive" DockPanel.Dock="Right" Content="仅结束跟踪…" Click="PreviewClicked"
+              Height="28" ToolTip="先预览再确认。保留记录、分支与提交，不改动 Git。"/>
+      <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+    </DockPanel>
+    <DockPanel Grid.Row="1" x:Name="Selector" Margin="0,14,0,0">
+      <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
+        <Button Content="新建批次" Click="NewClicked" Margin="0,0,0,6"/>
+        <Button x:Name="Refresh" Content="刷新" Click="RefreshClicked"/>
+      </StackPanel>
+      <Grid>
+        <ListBox x:Name="History" AutomationProperties.Name="本桌 Git 批次" SelectionChanged="BatchChanged"
+                Background="#1B2229" BorderBrush="{StaticResource Stroke}" Height="74"
+                ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto">
+          <ListBox.ItemContainerStyle>
+            <Style TargetType="ListBoxItem">
+              <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+              <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+              <Setter Property="Template">
+                <Setter.Value>
+                  <ControlTemplate TargetType="ListBoxItem">
+                    <Border x:Name="Item" Background="Transparent" BorderBrush="Transparent" BorderThickness="3,0,0,0" Height="33" Padding="8,0">
+                      <ContentPresenter/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Item" Property="Background" Value="#283139"/></Trigger>
+                      <Trigger Property="IsSelected" Value="True">
+                        <Setter TargetName="Item" Property="Background" Value="#203939"/>
+                        <Setter TargetName="Item" Property="BorderBrush" Value="{StaticResource Mint}"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </Setter.Value>
+              </Setter>
+            </Style>
+          </ListBox.ItemContainerStyle>
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Label}"/>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <TextBlock x:Name="Empty" Text="本桌还没有 Git 批次" IsHitTestVisible="False"
+                   Foreground="{StaticResource Muted}" HorizontalAlignment="Center"/>
+      </Grid>
+    </DockPanel>
+    <StackPanel Grid.Row="2" x:Name="StartForm">
+      <TextBlock Text="目标 Git 仓库根目录" Foreground="{StaticResource Mint}" Margin="0,15,0,6"/>
+      <DockPanel>
+        <Button DockPanel.Dock="Right" Content="选择目录" Margin="10,0,0,0" VerticalAlignment="Top" Click="BrowseClicked"/>
+        <TextBox x:Name="Repository" AutomationProperties.Name="目标 Git 仓库根目录" MaxHeight="70"/>
+      </DockPanel>
+    </StackPanel>
+    <TextBox Grid.Row="3" x:Name="Details" IsReadOnly="True" IsUndoEnabled="False" Padding="13,11"
+             FontFamily="Consolas, Microsoft YaHei UI" FontSize="14" TextBlock.LineHeight="22"
+             AutomationProperties.Name="分支、提交与文件差异" Margin="0,14,0,0"/>
+    <StackPanel Grid.Row="4" x:Name="FinishForm">
+      <TextBlock Text="候选提交说明　·　单行，最多 200 字" Foreground="{StaticResource Mint}" Margin="0,12,0,5"/>
+      <TextBox x:Name="Message" AcceptsReturn="True" AutomationProperties.Name="候选提交说明" MaxHeight="64"/>
+    </StackPanel>
+    <TextBox Grid.Row="5" x:Name="Notice" Foreground="#EDBB82" IsReadOnly="True" Margin="0,12,0,0" MaxHeight="68"
+             Background="Transparent" Padding="0" BorderThickness="0" AutomationProperties.Name="Git 批次提示"/>
+    <DockPanel Grid.Row="6" Margin="0,15,0,0">
+      <Button DockPanel.Dock="Right" IsCancel="True" Content="关闭" Margin="10,0,0,0"/>
+      <Button x:Name="Back" Content="返回修改" Click="BackClicked" DockPanel.Dock="Right"/>
+      <Button x:Name="Preview" Click="PreviewClicked" Style="{StaticResource Primary}" DockPanel.Dock="Right"/>
+      <Button x:Name="Cleanup" Content="预览清理任务分支" Click="PreviewClicked" DockPanel.Dock="Right"
+              ToolTip="已在其他 Git 工具中合并候选时，可直接核对清理条件。" Margin="0,0,10,0"/>
+      <Button x:Name="CancelBatch" Content="预览取消空批次" Click="PreviewClicked" DockPanel.Dock="Right"
+              Margin="0,0,10,0"/>
+      <Button x:Name="Apply" Style="{StaticResource Primary}" HorizontalAlignment="Left" Click="ApplyClicked"/>
+    </DockPanel>
+  </Grid>
+</Window>
