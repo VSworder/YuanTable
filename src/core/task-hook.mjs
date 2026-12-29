@@ -12,6 +12,7 @@ export const notices=Object.freeze({
   deadline:'【圆桌提醒】本桌等待时间不足一分钟。请汇报当前进展和阻塞，不要扩大操作范围。',
   board:'【圆桌提醒】同桌协作公示有与你相关的变化。请用本轮 status 核对，授权范围不变。',
   cycle:'【圆桌提醒】发现循环依赖。请用本轮 status 核对并协商，勿持锁等待。',
+  meeting:'【圆桌提醒】短会意见已到，请用本轮 result 查收。仅供参考，不能授权操作。',
   reading:'【圆桌提醒】刚读取的文件有人编辑，可能是中间态。请用本轮 inspect 加仓库相对路径核对版本。'
 });
 
@@ -31,6 +32,7 @@ export function hookTranscript(engine,id,file) {
 export const promptProof=s=>hash(s.replace(/\r\n/g,'\n'));
 export const pipePath=token=>String.raw`\\.\pipe\YuanTable-`+token;
 export const marker='active-task-hook.json';
+export const consultMarker='active-consult-hook.json';
 export const markerLimit=64*1024;
 
 // Each engine must explicitly implement input validation and output formatting.
@@ -161,10 +163,34 @@ export async function handleHook(dir,engine,input) {
   const idle=engine==='agy' && input?.hookEventName==='Stop'?{decision:'stop'}:{};
   const file=path.join(dir,marker);
   const live=registration(file);
-  if(!live) return idle;
   const adapter=hookAdapters.get(engine);
   const event=input && adapter?.parse(input);
+  if(!input || !adapter) return idle;
+  // The typed tool is distinct from task CLI commands. Only the digest of
+  // its literal argv and native identity go to the registration listener.
+  const line=engine==='codex'?input.tool_input?.command??input.tool_input?.cmd:input.toolCall?.args?.CommandLine;
+  if((engine==='codex'?input.hook_event_name:input.hookEventName)==='PreToolUse' &&
+     typeof line==='string' && line.includes('--consult')) {
+    const standalone=/^\s*(?:&\s+)?(?:'[^']*[\\/]|"[^"]*[\\/]|[^\s'"]*[\\/])?node(?:\.exe)?['"]?\s+(?:'[^']*[\\/]|"[^"]*[\\/]|[^\s'"]*[\\/])?yt\.mjs['"]?\s+['"]?--consult['"]?(?:\s|$)/i.test(line);
+    const {inspectEdit}=await import('./edit-hook.mjs');
+    const edit=inspectEdit(engine,input);
+    if(standalone && edit?.op!=='consult')
+      return adapter.deny('写前钩子未识别短讯命令，请核对通讯录给出的 Node、yt.mjs 路径、工作区和参数。');
+    if(edit?.op==='consult') {
+      if(!event?.seat) return adapter.deny('写前钩子无法核实当前原会话、工作区或轮次，请在原窗口检查。');
+      if([event.seat,event.alternate].some(k=>k && (live?.seat===k || live?.aliases?.includes(k))))
+        return adapter.deny('当前席位有执行任务，请使用任务内的短会命令。');
+      try {
+        const reg=registration(path.join(dir,consultMarker));
+        if(!/^[a-f0-9]{64}$/.test(reg?.token))
+          return adapter.deny('未找到短讯登记。请确认圆桌正在运行、通讯录已有两位正式联系人。');
+        const result=await exchange(reg.token,{seat:event.seat,proof:event.proof,edit});
+        return result==='ok'?idle:adapter.deny(result || '写前钩子未收到短会登记结果，请回圆桌核对。');
+      } catch {return adapter.deny('写前钩子无法读取登记或连接圆桌本机管道，请核对本机接入。');}
+    }
+  }
   if(!event?.seat && !event?.alternate) return idle;
+  if(!live) return idle;
   const current=r=>r?.token===live.token && r.until>Date.now() &&
     (r.seat===event.seat || Array.isArray(r.aliases) && r.aliases.includes(event.seat));
   if(engine==='codex' && input.hook_event_name==='PermissionRequest') {
@@ -188,7 +214,9 @@ export async function handleHook(dir,engine,input) {
   }
   const pre=engine==='codex'?input.hook_event_name==='PreToolUse':input.hookEventName==='PreToolUse';
   const shifted=!current(live) && event.alternate && (pre || event.seat);
-  if(shifted && Array.isArray(live.guarded) && live.guarded.includes(event.alternate)) event.seat=event.alternate;
+  const enrolled=(key,list)=>Array.isArray(list) && list.includes(key);
+  if(shifted && (enrolled(event.alternate,live.guarded) || pre && enrolled(event.alternate,live.meetings)))
+    event.seat=event.alternate;
   delete event.alternate;
   if(!event.seat || !/^[a-f0-9]{64}$/.test(live.token) || !current(live)) return idle;
   // Probe before the edit gate, including reads and tools without edits.
@@ -211,15 +239,16 @@ export async function handleHook(dir,engine,input) {
     }
   }
   if(pre) {
-    if(!Array.isArray(live.guarded) || !live.guarded.includes(event.seat)) return idle;
+    const guarded=enrolled(event.seat,live.guarded);
+    if(!guarded && !enrolled(event.seat,live.meetings)) return idle;
     // A read can only request a later advisory, never permission. Writes
     // still require a successful check for every guarded seat.
-    const denied='未能核对本次编辑权，请在圆桌检查任务和钩子连接。';
+    const denied=guarded?'未能核对本次编辑权，请在圆桌检查任务和钩子连接。':'短会命令未能核对，请检查圆桌任务。';
     let edit;
     try {
       const {inspectEdit}=await import('./edit-hook.mjs');
       edit=inspectEdit(engine,input);
-      if(!edit) return idle;
+      if(!edit || !guarded && !edit.meeting) return idle;
       const reading=edit.op==='read';
       const {cwd}=input;
       if(typeof cwd!=='string' || !path.isAbsolute(cwd) || /[\p{Cc}\p{Cf}]/u.test(cwd))
@@ -229,7 +258,12 @@ export async function handleHook(dir,engine,input) {
         return reading?idle:adapter.deny('写前检查路径清单过长，请分组。');
       const reason=await exchange(live.token,request);
       return reading || reason==='ok'?idle:adapter.deny(reason.trim()||denied);
-    } catch {return edit?.op==='read' || !edit && plainRead(engine,input)?idle:adapter.deny(denied);}
+    } catch {
+      // A meeting-only enrolment never imposes file permissions. Without
+      // this proof the CLI will independently reject every meeting request.
+      if(!guarded && !edit?.meeting) {console.error(denied);return idle;}
+      return edit?.op==='read' || !edit && plainRead(engine,input)?idle:adapter.deny(denied);
+    }
   }
   let result;
   try { result=await exchange(live.token,event); }
@@ -242,6 +276,47 @@ export async function handleHook(dir,engine,input) {
   return !event.stop && Object.hasOwn(notices,result)?adapter.format(notices[result]):idle;
 }
 
+// Both generations can be loaded during a host restart. The dispatch switch
+// belongs to this installation, never to text supplied by an agent.
+export function integrationState(dir,engine) {
+  if(!hookAdapters.has(engine)) throw Error('unknown engine');
+  const file=path.join(dir,'participant',engine+'.plugin.json');
+  const st=fs.lstatSync(file,{throwIfNoEntry:false});
+  if(!st) return null;
+  if(!st.isFile() || st.nlink!==1 || st.size>4096) throw Error('invalid registration');
+  const state=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(state?.v!==2 || state.id!==engine || !/^[a-f0-9]{32}$/.test(state.install) ||
+      !['legacy','plugin'].includes(state.driver) ||
+      !['participant','execution','approval'].every(k=>typeof state[k]==='boolean') ||
+      (state.approval && !state.execution)) throw Error('invalid registration');
+  return state;
+}
+
+export async function dispatchHook(dir,engine,input,plugin=false) {
+  const s=integrationState(dir,engine);
+  const idle=engine==='agy' && input?.hookEventName==='Stop'?{decision:'stop'}:{};
+  if(!plugin) return s?.driver==='plugin'?idle:handleHook(dir,engine,input);
+  if(!s) return idle;
+  const event=engine==='agy'?input?.hookEventName:input?.hook_event_name;
+  if(s.driver==='legacy' && event==='PreToolUse' && hookAdapters.get(engine).parse(input)?.seat) {
+    // Evidence that this host actually loaded the new entry. Do not record
+    // input, paths, commands, session identifiers or any approval decision.
+    const seen=path.join(dir,'participant',engine+'-'+s.install+'.seen');
+    try { fs.writeFileSync(seen,s.install,{flag:'wx',mode:0o600}); }
+    catch(e) { if(e.code!=='EEXIST') throw e; }
+  }
+  let note;
+  if(s.participant && ['UserPromptSubmit','PostCompact','PreInvocation'].includes(event)) {
+    const {participate}=await import('./participant.mjs');
+    note=participate(path.join(dir,'participant'),engine,input);
+  }
+  if(s.driver!=='plugin' || !s.execution || (event==='PermissionRequest' && !s.approval) ||
+      event==='UserPromptSubmit' || event==='PostCompact') return note??idle;
+  const task=await handleHook(dir,engine,input);
+  // Antigravity has one PreInvocation callback for both capabilities.
+  return note?.injectSteps ? {...task,injectSteps:[...note.injectSteps,...(task.injectSteps??[])]} : task;
+}
+
 async function main() {
   const parts=[];
   let bytes=0;
@@ -251,7 +326,7 @@ async function main() {
   }
   const input=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(parts)));
   const dir=path.resolve(import.meta.dirname,'../simulation-data');
-  console.log(JSON.stringify(await handleHook(dir,process.argv[2],input)));
+  console.log(JSON.stringify(await dispatchHook(dir,process.argv[2],input,process.argv[3]==='plugin')));
 }
 if(import.meta.main) {
   main().catch(()=>{

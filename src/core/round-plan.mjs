@@ -1,5 +1,7 @@
 import { check } from './errors.mjs';
 import { identity } from './session-wire.mjs';
+import { discussionTail } from './round-advisor.mjs';
+import { contextFor } from './round-context.mjs';
 
 // Each delivery (including work and receipt checks) still has a finite wait.
 // Only the whole discussion can opt out of a wall-clock deadline.
@@ -19,6 +21,39 @@ export function startBudget(plan) {
 
 // 'auto' is a separate consent path. Legacy plans never opt into it on resume.
 export const scheduling=Object.freeze({fixed:true,dynamic:true,auto:true,smart:false});
+
+// Make the opening decision once, on a draft of the table, before preview.
+// No speculative call into the live observer: its receipt cache belongs to
+// the last confirmed round until this preview is accepted.
+export function chooseOpening(t,plan,occupied) {
+  const {order,budget,scope}=plan;
+  const quotes=new Set(scope.quotes.map(n=>t.posts[n-1].author));
+  const members=new Set(order);
+  const roster=t.seats.map(identity).filter(k=>members.has(k));
+  const opened=new Map();
+  let previous;
+  for(let i=t.posts.length-1;i>=0;i--) {
+    const p=t.posts[i];
+    if(p.private || p.withdrawn || !members.has(p.author)) continue;
+    previous??=p.author;
+    if((p.kind==='proposal' || p.kind==='chat' && t.posts[i-1]?.kind==='question') &&
+       !opened.has(p.author)) opened.set(p.author,i+1);
+    if(opened.size===roster.length) break;
+  }
+  const options=roster.filter(k=>k!==t.posts.at(-1)?.author &&
+      contextFor(t,k,scope).materials.some(m=>m.number>=budget.id))
+    .map(k=>({key:k,waiting:occupied(k),quoted:quotes.has(k),turns:budget.counts[k]??0,
+      recent:k===previous,opened:opened.get(k)??0}));
+  check(options.length,'没有可接收本轮新材料的成员，请补充问题。');
+  // Keep the roster tie-break stable even when the user reselects a member.
+  options.sort((a,b)=>a.waiting-b.waiting || b.quoted-a.quoted || a.turns-b.turns ||
+    a.opened-b.opened || a.recent-b.recent);
+  const lead=options[0];
+  const reason=lead.waiting?'可开场成员均被占用，按原会话排队。':
+    lead.quoted?'优先请被引用的成员回应。':
+    options.some(s=>s.waiting)?'优先由空闲成员开场。':'按本轮发言次数和近期开场记录选择。';
+  return {order:[lead.key,...order.filter(k=>k!==lead.key)],reason};
+}
 
 // Find the smallest uniform per-seat ceiling which can accommodate n more
 // alternating replies. The previous speaker cannot take the first turn.
@@ -56,9 +91,12 @@ export function extendPlan(t,c) {
   const budget=structuredClone(b);
   delete budget.again;
   budget.limit=Math.max(b.limit,b.used+n);
-  budget.perSeat=extensionCap(b,order,last.author,n);
+  // When only the shared ceiling is in use, keep it shared on a reviewed
+  // extension. Legacy and explicitly narrower seat budgets keep their rules.
+  budget.perSeat=again.autoLead && b.perSeat===b.limit?budget.limit:extensionCap(b,order,last.author,n);
   return {order:[...order],auto:true,maximum:n,close:false,budget,continuing:true,pauseEach:false,
-    offset:b.used,extension:{limit:b.limit,perSeat:b.perSeat,through:again.through}};
+    offset:b.used,extension:{limit:b.limit,perSeat:b.perSeat,through:again.through,
+      ...(again.autoLead?{autoLead:true}:{})}};
 }
 
 export function makePlan(t,c) {
@@ -68,6 +106,10 @@ export function makePlan(t,c) {
   const continuing=c.continueId!=null;
   const paused=continuing?t.budget?.paused:null;
   const auto=c.strategy==='auto';
+  check(c.autoLead==null || typeof c.autoLead==='boolean' && (!c.autoLead || auto),'自动选首席仅适用于自动接话。');
+  // Older clients which supply a specific sequence keep their original
+  // opener and limits. A bare automatic discussion needs no form fields.
+  const autoLead=auto && (c.autoLead??(c.order==null && c.limit==null && c.perSeat==null && c.roundMinutes==null));
   check(!paused?.auto || c.order!=null,'暂停后需重新指定成员和开场席。');
   const order=c.order??(auto?all:paused?.order??(t.mode==='chat'?all:[...all,all[0]]));
   check(Array.isArray(order) && order.length>0 && order.every(k=>all.includes(k)),
@@ -83,8 +125,8 @@ export function makePlan(t,c) {
     check(roundOpen(t.budget),(prior===10?'本轮十分钟已到':'本轮时间已到')+'，请取消「续本轮」另开一轮。');
     budget=structuredClone(t.budget);
   } else {
-    const limit=c.limit??all.length+1, perSeat=c.perSeat??2;
-    const roundMinutes=c.roundMinutes??10;
+    const limit=c.limit??(autoLead?30:all.length+1), perSeat=c.perSeat??(autoLead?limit:2);
+    const roundMinutes=c.roundMinutes??(autoLead?60:10);
     check(roundOptions.includes(roundMinutes),'整轮时限请选择 10、30、60 分钟或不限整轮。');
     check(Number.isSafeInteger(limit) && limit>0 && Number.isSafeInteger(perSeat) && perSeat>0,
       '总次数和单席上限必须为正整数。');
@@ -105,7 +147,7 @@ export function makePlan(t,c) {
     // reviewed round. Starting a new automatic discussion still needs two.
     const finalChat=continuing && budget.chat && t.mode==='chat' && Array.isArray(c.chat);
     check(maximum>=(finalChat?1:2),'自动接话至少需剩余两次，请改用单席点名。');
-    return {order:[...order],auto:true,maximum,close:false,budget,continuing,pauseEach:false,
+    return {order:[...order],auto:true,autoLead,maximum,close:false,budget,continuing,pauseEach:false,
       offset:budget.used,resuming:!!paused};
   }
   check(order.length<=budget.limit-budget.used,'超出总次数，请减少发言或调整新一轮上限。');
@@ -144,10 +186,10 @@ export function roleFor(plan,step) {
 // to the original session key before a reorder. This never modifies the order.
 export function suggestedSeat(t) {
   const post=t.posts.at(-1);
-  const last=post.text.trimEnd().split('\n').at(-1);
-  const match=/^【建议下一席】([1-9]\d*)$/.exec(last);
-  if(!match) return;
-  const seat=t.seats[Number(match[1])-1];
+  const {fields}=discussionTail(post.text);
+  const number=fields.get('建议下一席');
+  if(fields.keys().next().value!=='建议下一席' || !/^[1-9]\d*$/.test(number)) return;
+  const seat=t.seats[Number(number)-1];
   if(!seat) return;
   const key=identity(seat);
   if(key!==post.author && (t.budget.counts[key]??0)<t.budget.perSeat) return key;

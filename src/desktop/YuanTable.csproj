@@ -24,11 +24,13 @@
     <Compile Include="../../tests/DesktopSmoke.cs" Link="DesktopSmoke.cs" />
     <Compile Include="../../tests/WorkPanelSmoke.cs" Link="WorkPanelSmoke.cs" />
     <Compile Include="../../tests/ChannelSmoke.cs" Link="ChannelSmoke.cs" />
+    <Compile Include="../../tests/TraySmoke.cs" Link="TraySmoke.cs" />
     <Compile Include="../../tests/AccessSmoke.cs" Link="AccessSmoke.cs" />
   </ItemGroup>
   <ItemGroup>
     <Resource Include="YuanTable.ico"/>
     <Content Include="../core/**/*.mjs" Link="core/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../core/participant/SKILL.md" Link="core/participant/SKILL.md" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../core/relay/agy-card.ps1" Link="core/relay/agy-card.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

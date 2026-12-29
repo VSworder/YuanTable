@@ -15,8 +15,9 @@ namespace YuanTable;
 internal record DeskPreferences(bool Pinned=false,bool Muted=false,int Seen=0,double? Offset=null,
                                 RoundView.AgendaDraft? Agenda=null,bool Open=false)
 {
-    private static string Location(string root,string peer)=>Path.Combine(root,"round-view",
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(peer)))+".json");
+    private static string Key(string peer)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(peer)))+".json";
+    private static string Location(string root,string peer)=>Path.Combine(root,"round-view",Key(peer));
+    internal static string DraftPath(string root,string peer)=>Path.Combine(root,"round-drafts",Key(peer));
 
     internal static DeskPreferences Read(string root,string peer)
     {
@@ -43,22 +44,46 @@ internal record DeskPreferences(bool Pinned=false,bool Muted=false,int Seen=0,do
 internal record RecentTable(string Peer,string Title,int Count,long Updated,string Snippet,string Status,
                             DeskIssue[] Issues,int PostCount,string Mode)
 {
+    public bool Background {get;init;}
+    public bool Coordinating {get;init;}
+    public bool Timed {get;init;}
+    public string? MutePeer {get;init;}
+    internal static RecentTable[] Messages(RecentTable[] rows)=>rows.Where(t=>!t.Background).ToArray();
     public DeskPreferences Prefs {get;init;}=new();
     public bool Pinned=>Prefs.Pinned;
-    public bool Running=>Issues.Any(i=>i.Kind is "running" or "waiting" or "approval") || Status is "排队中" or "讨论中" or "执行中";
+    public bool HasDraft {get;init;}
+    public Visibility DraftMark=>HasDraft?Visibility.Visible:Visibility.Collapsed;
+    public string Initial=>Title.Length==0?"桌":System.Globalization.StringInfo.GetNextTextElement(Title);
+    public Visibility Warning=>Urgent?Visibility.Visible:Visibility.Collapsed;
+    public string ClockOrBadge {
+        get {
+            if(Badge!="" || Updated<=0 || Updated>253402300799999) return Badge;
+            var time=DateTimeOffset.FromUnixTimeMilliseconds(Updated).LocalDateTime;
+            return time.ToString(time.Date==DateTime.Today?"HH:mm":"MM/dd");
+        }
+    }
+    public Brush BadgeColor=>Badge=="" || Prefs.Muted?Brushes.LightSlateGray:Brushes.MediumTurquoise;
+    public string RowHint=>Title+"\n"+Detail+(HasDraft?" · 有本机草稿":"");
+    public bool Running=>Coordinating || Issues.Any(i=>i.Kind is "running" or "waiting" or "approval") || Status is "排队中" or "讨论中" or "执行中";
     public bool Urgent=>Status=="待核对" || Issues.Any(i=>i.Kind is not ("running" or "waiting" or "pause"));
     public string Summary=>Snippet.Length==0?"还没有公开消息":Snippet.ReplaceLineEndings(" ");
     public string Badge=>Prefs.Muted?"静音":PostCount>Prefs.Seen?$"{PostCount-Prefs.Seen} 未读":"";
     public string Detail=>(Pinned?"置顶 · ":"")+(Issues.FirstOrDefault(i=>i.Kind=="approval")?.Label??Issues.FirstOrDefault()?.Label??Status)+$" · {Count} 席";
     public Brush Color=>Urgent?Brushes.SandyBrown:Brushes.LightSlateGray;
-    public static RecentTable[] Read(JsonElement data,string root)
+    public static RecentTable[] Read(JsonElement data,string root,bool markDrafts=false)
     {
         var rows=data.Deserialize<RecentTable[]>(new JsonSerializerOptions {PropertyNameCaseInsensitive=true})
             ?? throw new InvalidDataException("缺少圆桌列表");
         return rows.Select(t=>{
-            try { return t with {Prefs=DeskPreferences.Read(root,t.Peer)}; }
-            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException) {
-                return t with {Issues=[new("settings","显示设置损坏"),..t.Issues]};
+            if(t.Background && t.MutePeer==null) return t;
+            // A badge only needs file presence. Never put draft text into the shared synopsis or search.
+            if(markDrafts && !t.Background) {
+                string file=DeskPreferences.DraftPath(root,t.Peer);
+                t=t with {HasDraft=File.Exists(file) || File.Exists(Path.ChangeExtension(file,"work.json"))};
+            }
+            try { return t with {Prefs=DeskPreferences.Read(root,t.MutePeer??t.Peer)}; }
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) {
+                return t with {Prefs=new(Muted:true),Issues=[new("settings","显示设置损坏"),..t.Issues]};
             }
         }).OrderByDescending(t=>t.Pinned).ToArray();
     }
@@ -66,8 +91,21 @@ internal record RecentTable(string Peer,string Title,int Count,long Updated,stri
 
 public partial class RoundView
 {
+    internal Button ShelfContacts=>Rail.AddressBook;
+    private void ShellResized(object sender,SizeChangedEventArgs e)
+    {
+        // Reserve 144 / 440 / 300 for the three panes even at 916 DIP.
+        // Compacting only the rail leaves the user's saved column widths untouched.
+        Rail.Width=e.NewSize.Width<940?32:54;
+    }
+    internal bool CanNavigateFromNotice=>Visibility!=Visibility.Visible || edit==null && !WorkOpen &&
+        Review.Visibility!=Visibility.Visible && !Approvals.IsOpen && (peer!=null || chosen.Count==0 && DeskName.Text.Length==0);
+    internal void NoticeBlocked()=>Status.Text="新待办仍在工作台，请先核对当前窗口。";
+    internal bool DraftWriteFailed=>unsavedDrafts.Count!=0 || workDraftErrors.Count!=0;
     private RecentTable[] shelfRows=[];
-    private int shelfVersion,findIndex;
+    private int shelfVersion;
+    private int? lastFoundNumber;
+    private bool findStarted;
     private bool updatingShelf,settingsOpen,deskReadError;
     private DeskPreferences deskPrefs=new();
     private string? pinnedTopic;
@@ -97,10 +135,11 @@ public partial class RoundView
 
     private void LoadDesk(string table,string? nextMode)
     {
+        ResetFindPosition();
         LoadWidths(client!.DataDirectory);
         deskReadError=false;
         try { deskPrefs=DeskPreferences.Read(client!.DataDirectory,table); }
-        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException) {
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) {
             deskPrefs=new();
             deskReadError=true;
             IndexErrors.Text="本桌显示设置读取失败，保留原件。"+ex.Message;
@@ -116,7 +155,8 @@ public partial class RoundView
         double remaining=Scroll.ScrollableHeight-Scroll.VerticalOffset;
         bool atEnd=remaining<40;
         double draftHeight=StagedPane.Visibility==Visibility.Visible?StagedPane.ActualHeight:0;
-        var seen=remaining-draftHeight<40?Feed.Items.Count:deskPrefs.Seen;
+        bool visible=IsVisible && Window.GetWindow(this)?.WindowState!=WindowState.Minimized;
+        var seen=visible && remaining-draftHeight<40?Feed.Items.Count:deskPrefs.Seen;
         var next=new DeskPreferences(PinTable.IsChecked==true,MuteTable.IsChecked==true,seen,
             atEnd?null:Scroll.VerticalOffset,CaptureAgenda(),settingsOpen);
         try { next.Write(client.DataDirectory,peer); deskPrefs=next; }
@@ -159,14 +199,16 @@ public partial class RoundView
             SettingsColumn.MaxWidth=show?available-left:0;
             SideColumn.Width=creating?new GridLength(0.85,GridUnitType.Star):new GridLength(left);
             SettingsColumn.Width=new GridLength(right);
+            DeskList.Tag=left<198?"compact":null;
         }
         Shelf.Visibility=DeskControls.Visibility=DeskOptions.Visibility=Shown(!creating);
         SeatsFrame.Visibility=Shown(creating || show);
         Grid.SetColumn(SeatsFrame,creating || expanded?1:2);
         MoveConversation(expanded);
         // Leave room for messages even when approval, wait and chat strips coexist.
-        ComposerFrame.MaxHeight=mode=="execute" && Body.ActualHeight>0?Math.Max(220,Body.ActualHeight-136):double.PositiveInfinity;
+        LayoutWritingArea();
         SettingsToggle.Content=expanded?"聊天居中":show?"收起设置":mode=="execute"?"本桌任务":"本桌设置";
+        UpdateDeskPane();
     }
     private ColumnDefinition DividerColumn(object sender)=>sender==ShelfDivider?SideColumn:SettingsColumn;
     private void SetDeskWidth(object sender,double? value)
@@ -261,23 +303,27 @@ public partial class RoundView
     {
         SaveDesk();
         RenderShelf();
+        _=RefreshShelfAsync();
     }
     private void UpdateAccess()
     {
         Access.IsEnabled=!AnyActive && Refresh.IsEnabled;
         Access.ToolTip=AnyActive?"有圆桌正在运行或排队，结束后可调整本机接入。":"查看接入状态，确认安装或管理反重力组件";
+        Rail.Access.IsEnabled=Access.IsEnabled;
+        Rail.Access.ToolTip=Access.ToolTip;
     }
-    private async Task RefreshShelfAsync()
+    internal async Task RefreshShelfAsync()
     {
         var connection=client;
         var stamp=++shelfVersion;
         if(connection==null) return;
         try {
-            var result=await connection.SendAsync(new {op="round.recent"});
+            var result=await connection.SendAsync(new {op="round.recent",forInbox=true});
             if(connection!=client || stamp!=shelfVersion) return;
-            shelfRows=RecentTable.Read(result,connection.DataDirectory);
-            AnyActive=Visibility==Visibility.Visible && Active || shelfRows.Any(t=>t.Running);
-            TablesChanged?.Invoke(shelfRows);
+            var overview=RecentTable.Read(result,connection.DataDirectory,markDrafts:true);
+            shelfRows=RecentTable.Messages(overview);
+            AnyActive=Visibility==Visibility.Visible && Active || overview.Any(t=>t.Running);
+            TablesChanged?.Invoke(overview);
             UpdateAccess();
             RenderShelf();
         } catch(Exception error) {
@@ -290,6 +336,7 @@ public partial class RoundView
         try {
             var query=DeskFilter.Text.Trim();
             DeskFilterHint.Visibility=Shown(query.Length==0);
+            ClearDeskFilter.Visibility=Shown(DeskFilter.Text.Length!=0);
             var rows=shelfRows.Where(r=>(r.Title+" "+r.Summary).Contains(query,StringComparison.OrdinalIgnoreCase))
                 .Select(r=>r.Peer==peer?r with {Prefs=deskPrefs with { Seen=r.PostCount }}:r)
                 .OrderByDescending(r=>r.Pinned).ThenByDescending(r=>r.Updated).ToArray();
@@ -303,17 +350,29 @@ public partial class RoundView
     {
         if(IsInitialized) RenderShelf();
     }
+    private void ClearDeskFilterClicked(object sender,RoutedEventArgs e)
+    {
+        DeskFilter.Clear();
+        DeskFilter.Focus();
+    }
     private async void DeskSelected(object sender,SelectionChangedEventArgs e)
     {
         if(updatingShelf || DeskList.SelectedItem is not RecentTable row || row.Peer==peer) return;
         if(!DeskList.IsEnabled || busy || peer!=null && edit!=null) { RenderShelf(); return; }
         await LoadAsync(row.Peer);
     }
+    private async void VisitMeetingClicked(object sender,RoutedEventArgs e)
+    {
+        if(sender is not Button {Tag:string target} || target==peer || !DeskList.IsEnabled || busy || edit!=null) return;
+        await LoadAsync(target);
+    }
     private void NavigationButtons(bool canEdit,bool naming)
     {
         LayoutDesks();
-        ShelfContacts.IsEnabled=canEdit && !naming;
-        DeskList.IsEnabled=ShelfNew.IsEnabled=ShelfInbox.IsEnabled=client!=null && !busy && !naming;
+        Rail.IsEnabled=Back.IsEnabled;
+        ShelfContacts.IsEnabled=canEdit && !naming && peer!=null;
+        DeskList.IsEnabled=ShelfNew.IsEnabled=client!=null && !busy && !naming;
+        Rail.GlobalDesk.IsEnabled=ShelfInbox.IsEnabled=DeskList.IsEnabled && peer!=null;
         DeskList.ToolTip=Active?"切桌后本桌继续运行。共用的原会话按顺序接话。":null;
         PinTable.IsEnabled=MuteTable.IsEnabled=!deskReadError;
         UpdateHeader();
@@ -328,8 +387,8 @@ public partial class RoundView
         string count=current && budget!=null
             ?$"已用 {budget.Used}/{budget.Limit} 次 · 剩余 {budget.Limit-budget.Used} 次"
             :$"上限 {TotalLimit.Text} 次";
-        HeaderBudget.Text=count+"　·　"+history;
-        HeaderBudget.ToolTip=BudgetInfo.Text+"\n"+Sub.Text+"\n"+history;
+        HeaderBudget.Text=Automatic && !current?history+"　·　可随时暂停":count+"　·　"+history;
+        HeaderBudget.ToolTip=(current?BudgetInfo.Text:count)+"\n"+Sub.Text+"\n"+history;
     }
 
     internal async Task LocateAsync(string table,DeskIssue issue)
@@ -341,9 +400,16 @@ public partial class RoundView
         if(client==null || client!=connection || Visibility!=Visibility.Visible) return;
         if(peer!=table || !timer.IsEnabled) await LoadAsync(table);
         if(peer!=table || busy || client==null || edit!=null) return;
+        if(issue.Ticket!=null) {
+            var live=await connection!.SendAsync(new{op="round.recent",forInbox=true});
+            if(client!=connection || peer!=table || busy) return;
+            if(!RecentTable.Read(live,connection.DataDirectory).Any(t=>t.Peer==table && t.Issues.Contains(issue))) {
+                Status.Text="这条待办已处理或发生变化，请查看本桌最新状态。";return;
+            }
+        }
         switch(issue.Kind) {
             case "approval" when issue.Number!=null:
-                Approvals.Open(issue.Number);
+                Approvals.Open(issue.Number,issue.Ticket);
                 if(!Approvals.IsOpen) Status.Text="审批已处理或状态有变，请核对当前任务。";
                 Buttons();
                 return;
@@ -365,13 +431,17 @@ public partial class RoundView
                 else Status.Text="任务状态已变化，请查看本桌进度。";
                 return;
             case "edits": OpenWork("edits"); return;
+            case "cooperation" or "outcome" or "limit" when mode=="execute" && !readOnly:
+                await ShowPlanAsync(issue.Kind=="outcome"?latestOutcome:null,issue.Number);return;
+            case "cooperation" or "outcome" or "limit":
+                Status.Text="请回到执行模式核对协作进度。";return;
             case "request":
                 await Run(()=>OpenWorkAsync("requests",issue.Request)); return;
             case "batch" when Batches.IsEnabled:
                 BatchesClicked(Batches,new RoutedEventArgs()); return;
             case "batch": Status.Text="请先结束在途任务、核对回执，再到执行模式查看 Git 批次。"; break;
             case "decision" or "card": Status.Text="问题已处理或发生变化，请查看最新发言。"; return;
-            case "pause": FocusComposer(); break;
+            case "discussionLimit" or "pause": FocusComposer(); break;
             case "waiting":
                 if(waiting.Length==0) Status.Text="排队状态已变化，请查看本桌进度。";
                 else QueueStrip.ScrollToTop();
@@ -388,18 +458,19 @@ public partial class RoundView
         PinnedTopic.Text=pinnedTopic??"";
         PinnedTopic.ToolTip=pinnedTopic;
         PinnedTopic.Visibility=Shown(mode=="topic" && pinnedTopic!=null);
-        findIndex=0;
-        FindCount.Text="";
+        RefreshFind();
     }
     private void FindClicked(object sender,RoutedEventArgs e)
     {
         bool open=FindBar.Visibility!=Visibility.Visible;
         FindBar.Visibility=Shown(open);
-        if(open) {FindText.Focus();FindText.SelectAll();}
+        if(open) {RefreshFind();FindText.Focus();FindText.SelectAll();}
     }
-    private void FindReset(object sender,TextChangedEventArgs e)
+    private void FindReset(object sender,TextChangedEventArgs e)=>ResetFindPosition();
+    private void ResetFindPosition()
     {
-        findIndex=0;
+        lastFoundNumber=null;
+        findStarted=false;
         if(IsInitialized) FindCount.Text="";
     }
     private void FindKeyDown(object sender,KeyEventArgs e)
@@ -407,14 +478,26 @@ public partial class RoundView
         if(e.Key==Key.Enter) {e.Handled=true;FindNext(sender,e);}
         if(e.Key==Key.Escape) {e.Handled=true;FindClicked(sender,e);}
     }
-    private void FindNext(object sender,RoutedEventArgs e)
+    private void FindNext(object sender,RoutedEventArgs e)=>RefreshFind(advance:true);
+    private void RefreshFind(bool advance=false)
     {
+        if(!advance && (!findStarted || FindBar.Visibility!=Visibility.Visible)) return;
         var query=FindText.Text.Trim();
         var matches=Feed.Items.Cast<Post>().Where(p=>!p.Withdrawn && query!="" &&
-            (p.Heading+" "+p.Text).Contains(query,StringComparison.OrdinalIgnoreCase)).Reverse().ToArray();
-        if(matches.Length==0) {FindCount.Text="无匹配";return;}
-        int index=findIndex++%matches.Length;
-        JumpPost(matches[index].Number);
+            (p.Heading+" "+p.Text).Contains(query,StringComparison.OrdinalIgnoreCase))
+            .Select(p=>p.Number).Reverse().ToArray();
+        findStarted=true;
+        if(matches.Length==0) {lastFoundNumber=null;FindCount.Text="无匹配";return;}
+        // Incoming posts shift ranks. Keep the last number as a boundary even if withdrawn.
+        if(!advance) {
+            int current=lastFoundNumber is int hit?Array.IndexOf(matches,hit):-1;
+            FindCount.Text=current<0?$"共 {matches.Length} 条":$"{current+1} / {matches.Length}";
+            return;
+        }
+        int index=lastFoundNumber is int last?Array.FindIndex(matches,n=>n<last):0;
+        if(index<0) index=0;
+        lastFoundNumber=matches[index];
+        JumpPost(matches[index]);
         FindCount.Text=$"{index+1} / {matches.Length}";
         FindText.Focus();
     }

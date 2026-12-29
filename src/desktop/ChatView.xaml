@@ -61,10 +61,6 @@
       <Setter Property="Foreground" Value="{StaticResource Muted}"/>
       <Setter Property="Height" Value="28"/>
     </Style>
-    <Style x:Key="Rail" TargetType="Button" BasedOn="{StaticResource Flat}">
-      <Setter Property="Height" Value="74"/>
-      <Setter Property="FontSize" Value="12"/>
-    </Style>
     <Style x:Key="Caption" TargetType="TextBlock">
       <Setter Property="Foreground" Value="{StaticResource Muted}"/>
       <Setter Property="FontSize" Value="12"/>
@@ -123,59 +119,11 @@
 
   <Grid>
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="72"/><ColumnDefinition Width="246"/><ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/><ColumnDefinition Width="246"/><ColumnDefinition Width="*"/>
     </Grid.ColumnDefinitions>
-    <DockPanel Background="#10151A" LastChildFill="False">
-      <Image DockPanel.Dock="Top" Width="36" Height="36" Margin="0,20,0,28"
-             Source="{StaticResource YuanTableMark}" ToolTip="YuanTable · 圆桌"/>
-      <Button DockPanel.Dock="Top" x:Name="Messages" Style="{StaticResource Rail}" Click="Navigate" ToolTip="返回消息和最近圆桌">
-        <StackPanel>
-          <Path Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                HorizontalAlignment="Center" Data="M1,1 H21 V16 H13 L7,21 V16 H1 Z M6,6 H16 M6,11 H13"/>
-          <TextBlock Text="消息" Margin="0,7,0,0"/>
-        </StackPanel>
-      </Button>
-      <Button DockPanel.Dock="Top" x:Name="AddressBook" Style="{StaticResource Rail}" ToolTip="从已确认的身份牌邀请成员，或绑定本机原会话">
-        <StackPanel>
-          <Path Stroke="{Binding Foreground,RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
-                HorizontalAlignment="Center" Data="M3,1 H20 V21 H3 Z M0,6 H5 M0,11 H5 M0,16 H5 M9,8 A2.7,2.7 0 1 0 14.4,8 A2.7,2.7 0 1 0 9,8 M7,17 C7,11 16,11 16,17"/>
-          <TextBlock Text="通讯录" Margin="0,7,0,0"/>
-        </StackPanel>
-      </Button>
-      <Button DockPanel.Dock="Top" x:Name="GlobalDesk" Style="{StaticResource Rail}" ToolTip="查看所有圆桌的待办、进度和异常">
-        <StackPanel>
-          <Path Stroke="{StaticResource Muted}" StrokeThickness="1.6" HorizontalAlignment="Center"
-                Data="M1,1 H21 V19 H1 Z M1,6 H21 M6,6 V19 M10,11 H17 M10,15 H15"/>
-          <TextBlock Text="工作台" Margin="0,7,0,0"/>
-        </StackPanel>
-      </Button>
-      <Button DockPanel.Dock="Top" x:Name="Contacts" Style="{StaticResource Rail}" Click="Navigate" ToolTip="原有的私聊、群聊和模拟成员">
-        <StackPanel>
-          <Path Stroke="{StaticResource Muted}" StrokeThickness="1.6" HorizontalAlignment="Center"
-                Data="M1,1 H17 V13 H8 L3,17 V13 H1 Z M20,5 H23 V18 H20 V21 L15,18 H10"/>
-          <TextBlock Text="私聊群聊" Margin="0,7,0,0"/>
-        </StackPanel>
-      </Button>
-      <Button DockPanel.Dock="Bottom" x:Name="Retry" Style="{StaticResource Flat}" Margin="0,0,0,18" FontSize="12" Content="重连"/>
-      <TextBlock DockPanel.Dock="Bottom" x:Name="Online" Text="● 本机在线" HorizontalAlignment="Center" Margin="0,12,0,24"
-                 Foreground="{StaticResource Mint}" FontSize="12" Visibility="Collapsed"/>
-      <Button DockPanel.Dock="Bottom" x:Name="Access" Style="{StaticResource Rail}" ToolTip="检查本机程序、会话索引与可选的反重力组件">
-        <StackPanel>
-          <Path Stroke="{StaticResource Muted}" StrokeThickness="1.6" HorizontalAlignment="Center"
-                Data="M1,2 H23 V16 H1 Z M12,16 V21 M6,21 H18 M5,9 H9 L11,6 L14,12 L16,9 H19"/>
-          <TextBlock Text="本机接入" Margin="0,7,0,0"/>
-        </StackPanel>
-      </Button>
-      <Button DockPanel.Dock="Bottom" x:Name="OpenExamples" Style="{StaticResource Rail}" Click="ExamplesClicked" ToolTip="使用本地示例，不消耗模型额度">
-        <StackPanel>
-          <Path Stroke="{StaticResource Muted}" StrokeThickness="1.6" HorizontalAlignment="Center"
-                Data="M1,1 H23 V19 H1 Z M10,6 L16,10 10,14 Z"/>
-          <TextBlock Text="本地模拟" Margin="0,7,0,0"/>
-        </StackPanel>
-      </Button>
-    </DockPanel>
+    <local:NavRailControl x:Name="Rail"/>
 
-    <Border Grid.Column="1" Background="#1A2026" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,1,0">
+    <Border x:Name="MessageList" Grid.Column="1" Background="#1A2026" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,1,0">
       <DockPanel>
         <DockPanel DockPanel.Dock="Top" Margin="17,17,14,17" Height="30">
           <Button DockPanel.Dock="Right" x:Name="OpenRounds" Content="＋ 新建圆桌" Padding="9,0" Height="30" FontSize="12"
@@ -203,7 +151,7 @@
       </DockPanel>
     </Border>
 
-    <Grid Grid.Column="2">
+    <Grid x:Name="MessageBodyPanel" Grid.Column="2">
       <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
       <Grid x:Name="Welcome" Margin="28,28,28,20">
         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Width="428" Margin="0,0,0,28">
@@ -315,6 +263,88 @@
           <TextBlock x:Name="ErrorText" Foreground="#FFBEA8" TextWrapping="Wrap"/>
         </DockPanel>
       </Border>
+    </Grid>
+
+    <Grid x:Name="BookPage" Grid.Column="1" Grid.ColumnSpan="2" Visibility="Collapsed">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="246"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Border Background="#1A2026" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,1,0">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="17,17,14,17" Height="30">
+            <Button x:Name="BookAdd" DockPanel.Dock="Right" Content="＋ 添加" Click="BookAddClicked" Style="{StaticResource Primary}"
+                    WindowChrome.IsHitTestVisibleInChrome="True" Height="30" Padding="12,0" FontSize="13" AutomationProperties.Name="添加联系人"/>
+            <TextBlock Text="通讯录" FontSize="19" FontWeight="SemiBold"/>
+          </DockPanel>
+          <Grid DockPanel.Dock="Top" Margin="15,2,14,16">
+            <TextBox x:Name="BookSearch" TextChanged="BookFiltered" Height="33" Padding="30,0,29,0" MaxLength="100"
+                     AutomationProperties.Name="搜索联系人或原会话"/>
+            <Path Margin="10,0" HorizontalAlignment="Left" VerticalAlignment="Center" Stroke="{StaticResource Muted}" StrokeThickness="1.4"
+                  Data="M1,6 A5,5 0 1 0 11,6 A5,5 0 1 0 1,6 M10,10 L14,14" IsHitTestVisible="False"/>
+            <TextBlock Margin="31,0,0,0" x:Name="BookSearchHint" Text="搜索联系人或原会话" Foreground="{StaticResource Muted}" IsHitTestVisible="False" FontSize="12"/>
+            <Button x:Name="BookClear" Click="BookClearClicked" Visibility="Collapsed" HorizontalAlignment="Right" Margin="0,0,3,0"
+                    Content="×" FontSize="16" Width="25" Style="{StaticResource Flat}" ToolTip="清空搜索"/>
+          </Grid>
+          <DockPanel DockPanel.Dock="Bottom" Margin="16,12,10,12">
+            <Button x:Name="BookRefresh" Content="刷新" DockPanel.Dock="Right" Click="BookRefreshClicked" Style="{StaticResource Flat}"/>
+            <TextBlock x:Name="BookCount" Foreground="{StaticResource Muted}" FontSize="12"/>
+          </DockPanel>
+          <ListBox x:Name="BookRows" ItemTemplate="{StaticResource PersonRow}" SelectionChanged="BookSelected"
+                   AutomationProperties.Name="正式联系人"/>
+        </DockPanel>
+      </Border>
+      <DockPanel Grid.Column="1">
+        <Border DockPanel.Dock="Top" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,0,1" Padding="26,0,160,0" Height="64">
+          <TextBlock Text="联系人详情" FontSize="16" FontWeight="SemiBold"/>
+        </Border>
+        <TextBlock DockPanel.Dock="Top" x:Name="BookNotice" TextWrapping="Wrap" Foreground="SandyBrown" Margin="26,12,26,0"/>
+        <Grid>
+          <StackPanel x:Name="BookEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24,0,24,60">
+            <Path Stroke="{StaticResource Mint}" StrokeThickness="2" HorizontalAlignment="Center" Margin="0,0,0,20"
+                  Data="M6,0 H46 V48 H6 Z M0,10 H12 M0,24 H12 M0,38 H12 M20,17 A6,6 0 1 0 32,17 A6,6 0 1 0 20,17 M15,36 C15,24 37,24 37,36"/>
+            <TextBlock x:Name="BookEmptyTitle" Text="正在读取通讯录…" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+            <TextBlock x:Name="BookEmptyHint" Foreground="{StaticResource Muted}" Margin="0,10,0,20" TextWrapping="Wrap" TextAlignment="Center"/>
+            <Button x:Name="BookFirst" Visibility="Collapsed" Content="添加联系人" Click="BookAddClicked" HorizontalAlignment="Center" Style="{StaticResource Primary}"/>
+          </StackPanel>
+          <ScrollViewer x:Name="BookDetail" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="30,16,30,30" MaxWidth="740">
+              <DockPanel Margin="0,0,0,24">
+                <Border x:Name="BookTile" Width="66" Height="66" Margin="0,0,18,0" Padding="8">
+                  <Viewbox StretchDirection="DownOnly"><TextBlock x:Name="BookInitial" FontSize="26"/></Viewbox>
+                </Border>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock x:Name="BookName" FontSize="23" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="BookState" Margin="0,5,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+              </DockPanel>
+              <TextBlock x:Name="BookRole" TextWrapping="Wrap" Margin="0,0,0,18"/>
+              <WrapPanel>
+                <Button x:Name="BookEdit" Content="编辑资料" Click="BookEditClicked" Margin="0,0,10,8"/>
+                <Button x:Name="BookRebind" Content="换绑会话" Click="BookRebindClicked" Margin="0,0,10,8"/>
+                <Button x:Name="BookDelete" Content="删除身份牌" Click="BookDeleteClicked" Style="{StaticResource Flat}"
+                        Foreground="#FFA997" Margin="0,0,0,8" VerticalAlignment="Center"/>
+              </WrapPanel>
+              <Separator Margin="0,16,0,6" Background="{StaticResource Stroke}"/>
+              <TextBlock Text="绑定的原会话" Style="{StaticResource Caption}"/>
+              <TextBlock x:Name="BookTitle" FontWeight="SemiBold" TextWrapping="Wrap"/>
+              <TextBlock Text="工作区" Style="{StaticResource Caption}"/>
+              <TextBlock x:Name="BookWorkspace" TextWrapping="Wrap"/>
+              <TextBlock Text="会话编号" Style="{StaticResource Caption}"/>
+              <TextBox x:Name="BookId" IsReadOnly="True" TextWrapping="Wrap" Background="Transparent" BorderThickness="0" Padding="0"
+                       AutomationProperties.Name="原会话编号"/>
+              <Expander x:Name="BookHistory" Header="历任会话" Foreground="{StaticResource Ink}" Margin="0,20,0,0">
+                <TextBlock x:Name="BookPrevious" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,10,0,0"/>
+              </Expander>
+              <Expander x:Name="BookDirect" Header="通讯录短讯" Foreground="{StaticResource Ink}" Margin="0,20,0,0">
+                <StackPanel Margin="0,10,0,0">
+                  <TextBlock x:Name="BookDirectHint" TextWrapping="Wrap" Foreground="{StaticResource Mint}"/>
+                  <TextBlock TextWrapping="Wrap" Margin="0,6,0,8" Foreground="{StaticResource Muted}"
+                             Text="在已接入写前钩子的原窗口用下方命令查名单。每轮可问一人一次，会消耗对方额度。只传本次问题和答复，保留本机记录。异常可在工作台核对。"/>
+                  <TextBox x:Name="BookCommand" IsReadOnly="True" TextWrapping="Wrap" AutomationProperties.Name="短讯查名单命令"/>
+                </StackPanel>
+              </Expander>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </DockPanel>
     </Grid>
 
     <Grid Grid.ColumnSpan="3" x:Name="Examples" Visibility="Collapsed" Background="#A006090B" KeyboardNavigation.TabNavigation="Cycle"

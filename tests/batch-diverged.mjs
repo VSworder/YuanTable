@@ -84,11 +84,14 @@ export function divergedTests(fixture) {
     restart();
     assert.equal(cmd('batchList')[0].state,'merged');
     const cleanup=view('cleanup');
+    assert.equal(cleanup.deleteReview,false);
+    assert.match(cleanup.details,/未包含原候选提交.*保留候选分支/);
     assert.equal(git('rev-parse',review.taskBranch),review.tip);
     assert.equal(apply(cleanup).state,'closed');
     assert.equal(git('branch','--list',review.taskBranch.slice(11)),'');
     assert.equal(git('rev-parse',review.reviewBranch),review.candidate);
     assert.equal(git('rev-parse','main'),result);
+    assert.match(cmd('batchList')[0].instruction,/候选分支和交接记录保留/);
   });
 
   test('Git 分叉 · 双方改成相同内容、单边删除和主线保留均列入文件来源',async t=>{
@@ -144,6 +147,24 @@ export function divergedTests(fixture) {
     write(file,'private change after preview\n');
     const dirty=snapshot();
     assert.throws(()=>apply(valid));
+    assert.equal(cmd('batchList')[0].state,'review');
+    assert.deepEqual(snapshot(),dirty);
+  });
+
+  test('Git 分叉 · 试合后任务分支出现等长同时间改动，确认被拦且仍可审查',async t=>{
+    const {root,git,cmd,view,trial,apply,write,snapshot}=await fork(t);
+    git('config','core.trustctime','false');
+    git('config','core.checkStat','minimal');
+    const local=path.join(root,file),time=new Date('2020-01-01T00:00:00Z');
+    fs.utimesSync(local,time,time);
+    git('update-index','--refresh');
+    const final=trial(view());
+    assert.equal(final.stage,'confirm');
+    write(file,content('personal-title','candidate-body'));
+    fs.utimesSync(local,time,time);
+    const dirty=snapshot();
+    assert.equal(dirty.status,'');
+    assert.throws(()=>apply(final),/工作区文件/);
     assert.equal(cmd('batchList')[0].state,'review');
     assert.deepEqual(snapshot(),dirty);
   });

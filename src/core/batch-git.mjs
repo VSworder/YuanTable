@@ -3,7 +3,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
-import {git,requireEditRepo,editHistory} from './edit-git.mjs';
+import {git,requireEditRepo,editHistory,createEditBase} from './edit-git.mjs';
 import {check} from './errors.mjs';
 
 const oid=/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -56,8 +56,46 @@ function inspect(root,b) {
 
 function available(root,ref,allowed=0) {
   const entries=git(root,['worktree','list','--porcelain','-z']).split('\0');
-  check(entries.filter(line=>line.toLowerCase()==='branch '+ref.toLowerCase()).length===allowed,
-    '其他工作树仍在使用这个分支，请在各工作树切离后再试。');
+  const used='其他工作树仍在使用这个分支，请完成二分、变基或切离分支后再试。';
+  const target=ref.toLowerCase();
+  check(entries.filter(line=>line.toLowerCase()==='branch '+target).length===allowed,used);
+  const count=entries.filter(line=>line.startsWith('worktree ')).length;
+  if(count===1)return; // requireEditRepo already checked our own operation markers.
+  // Detached HEAD hides the branch bisect/rebase will return to. Inspect only
+  // Git's administrative directories, never a path from another checkout.
+  const uncertain='无法核实其他工作树的分支占用，已停止本次操作。';
+  const common=git(root,['rev-parse','--path-format=absolute','--git-common-dir']).trimEnd();
+  check(path.isAbsolute(common),uncertain);
+  try {
+    const linked=path.join(common,'worktrees');
+    check(fs.lstatSync(common).isDirectory() && fs.lstatSync(linked).isDirectory(),uncertain);
+    const dirs=[common,...fs.readdirSync(linked).map(name=>path.join(linked,name))];
+    check(dirs.length===count,uncertain);
+    for(const dir of dirs) {
+      check(fs.lstatSync(dir).isDirectory(),uncertain);
+      const read=name=>{
+        const file=path.join(dir,name),stat=fs.lstatSync(file);
+        check(stat.isFile() && stat.size>0 && stat.size<=65536,uncertain);
+        return new TextDecoder('utf-8',{fatal:true}).decode(fs.readFileSync(file)).trimEnd().toLowerCase();
+      };
+      if(fs.lstatSync(path.join(dir,'BISECT_START'),{throwIfNoEntry:false})) {
+        const start=read('BISECT_START');
+        check(start && !hidden.test(start),uncertain);
+        check(start!==target && 'refs/heads/'+start!==target,used);
+      }
+      for(const rebase of ['rebase-merge','rebase-apply']) {
+        const state=fs.lstatSync(path.join(dir,rebase),{throwIfNoEntry:false});
+        if(!state)continue;
+        check(state.isDirectory(),uncertain);
+        const start=read(path.join(rebase,'head-name'));
+        check(!hidden.test(start) && (start.startsWith('refs/heads/') || start==='detached head'),uncertain);
+        check(start!==target,used);
+        const updates=path.join(rebase,'update-refs');
+        if(fs.lstatSync(path.join(dir,updates),{throwIfNoEntry:false}))
+          check(!read(updates).split(/\r?\n/).includes(target),used);
+      }
+    }
+  } catch(e) {check(false,e.message===used?used:uncertain);}
 }
 
 function treeOf(root,commit) {
@@ -176,6 +214,22 @@ function ordinaryTree(root,tree) {
 }
 
 function protectLocalFiles(root,from,to) {
+  // Status and read-tree can both trust cached size/mtime. Reuse the editor's
+  // content check for tracked paths that this checkout will replace or delete.
+  // Bound each set of literal pathspecs for the Windows command line.
+  const existing=git(root,['diff',...diffFlags,'--diff-filter=MDT','--name-only','-z',from,to,'--']);
+  let files=[],length=0;
+  const verify=()=>{
+    if(files.length) check(createEditBase(root,files).head===from,changed);
+    files=[];
+    length=0;
+  };
+  for(const file of existing.split('\0').filter(Boolean)) {
+    if(length+file.length+24>24000) verify();
+    files.push(file);
+    length+=file.length+24;
+  }
+  verify();
   // Ignored paths do not appear in status. A read-tree dry run alone does
   // not reliably flag them, including under a junction or a replaced parent.
   const additions=git(root,['diff',...diffFlags,'--diff-filter=A','--name-only','-z',from,to,'--']);
@@ -279,6 +333,11 @@ function snapshot(root,b,action,timestamp) {
       check(oid.test(integrated),'无法核对已合入的提交。');
       git(root,['merge-base','--is-ancestor',integrated,target],
         {message:'原分支尚未包含本批合入结果，请先审查并合并。'});
+      // A trial merge may have created a new commit with a different parent.
+      // Only remove the original candidate if it too is reachable from the target.
+      state.deleteReview=integrated===review ||
+        git(root,['merge-base','--is-ancestor',review,target],{acceptOne:true})!==null;
+      if(state.deleteReview) available(root,reviewBranch);
       state.candidate=review;
     }
     state.tip=task;
@@ -341,7 +400,7 @@ export function applyGitBatch(root,b,action,preview) {
     checkoutTree(root,state,false);
   } else {
     commands=['verify '+baseBranch+' '+target,'delete '+taskBranch+' '+tip];
-    if(action==='cleanup') commands.push('verify '+reviewBranch+' '+candidate);
+    if(action==='cleanup') commands.push((state.deleteReview?'delete ':'verify ')+reviewBranch+' '+candidate);
   }
   git(root,['update-ref','--no-deref','-m','YuanTable '+action,'--stdin'],
     {input:['start',...commands,'prepare','commit',''].join('\n'),message:'Git 分支操作未获确认，请核对分支、权限和占用情况。'});
@@ -383,10 +442,16 @@ export function checkGitBatch(root,b,action,s) {
       git(root,['rev-list','--parents','-1',target]).trimEnd()===target+' '+s.target,unclear);
     return {applied:true,mergedCommit:target};
   } else {
-    check((action==='cleanup' || action==='cancel') && branch===s.baseBranch && review===s.candidate,unclear);
+    check((action==='cleanup' || action==='cancel') && branch===s.baseBranch,unclear);
+    if(action==='cleanup') check(oid.test(s.tip) && s.tip===b.tip &&
+      oid.test(s.candidate) && s.candidate===b.candidate,unclear);
     if(target!==s.target) git(root,['merge-base','--is-ancestor',s.target,target],{message:unclear});
-    if(task===s.tip) return {applied:false};
-    check(!task,unclear);
+    // Older pending records only authorized removing the task branch. Never
+    // infer a wider deletion or accept a partial transaction after restart.
+    if(task===s.tip && review===s.candidate) return {applied:false};
+    const deleteReview=action==='cleanup' && s.deleteReview===true;
+    check(!task && review===(deleteReview?undefined:s.candidate),unclear);
+    if(deleteReview) git(root,['merge-base','--is-ancestor',s.candidate,target],{message:unclear});
   }
   return {applied:true};
 }

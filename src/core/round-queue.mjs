@@ -95,7 +95,12 @@ export class TurnQueue {
       for(const run of d.runs) {
         if(d===desk && (!run.side || !run.waiting)) continue;
         const pins=run.review?.pins;
-        if(pins?.[key] && digest(pins[key])===digest(pin)) followers.push(pins);
+        if(pins?.[key] && digest(pins[key])===digest(pin)) {
+          followers.push(pins);
+          const coord=run.review?.plan?.work?.coord,grant=d.coordinator?.grant;
+          if(run.waiting && coord && grant?.id===coord.run && digest(grant.pins[key])===digest(pin))
+            followers.push(grant.pins);
+        }
       }
     }
     if(!followers.length && !reuse) return pin;

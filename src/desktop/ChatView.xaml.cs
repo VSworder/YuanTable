@@ -30,7 +30,7 @@ public partial class ChatView : UserControl
     private string? returnPeer;
     internal event Action<string>? TableSelected;
     internal event Action? CaptionChanged;
-    internal string Caption => home || current==null ? Section.Text :
+    internal string Caption => BookPage.Visibility==Visibility.Visible?"通讯录":home || current==null ? Section.Text :
         current.Name + " · " + (current.Direct==null ? "群聊" : "私聊");
     private record DraftState(string Text,Post? Quote,string? Recipient,int Mode);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -49,9 +49,24 @@ public partial class ChatView : UserControl
     internal bool Busy { get; private set; }
     internal bool HasActive => data?.Rooms.Any(r=>r.Active!=0)==true;
 
+    // Both views use the same navigation surface, retaining the existing
+    // routes and enablement checks in the owner of each page.
+    internal Button Messages=>Rail.Messages;
+    internal Button Contacts=>Rail.Contacts;
+    internal Button AddressBook=>Rail.AddressBook;
+    internal Button Access=>Rail.Access;
+    internal Button GlobalDesk=>Rail.GlobalDesk;
+    internal Button OpenExamples=>Rail.OpenExamples;
+    internal Button Retry=>Rail.Retry;
+    private TextBlock Online=>Rail.Online;
+
     public ChatView()
     {
         InitializeComponent();
+        Contacts.Visibility=OpenExamples.Visibility=Visibility.Visible;
+        Messages.Click+=Navigate;
+        Contacts.Click+=Navigate;
+        OpenExamples.Click+=ExamplesClicked;
         Engine.ItemsSource = new[]{"本地模拟 · 不联网","Claude Code · 使用本机配置"};
         Engine.SelectedIndex = 0;
         Effort.ItemsSource = Levels;
@@ -79,7 +94,7 @@ public partial class ChatView : UserControl
     private async Task LoadTablesAsync(CoreClient source)
     {
         var result=await source.SendAsync(new {op="round.recent"});
-        if(client==source) tables=RecentTable.Read(result,source.DataDirectory);
+        if(client==source) tables=RecentTable.Read(result,source.DataDirectory,markDrafts:true);
     }
     internal Task ReturnToMessagesAsync()=>RunAsync(async source=>{
         if(contacts) Filter.Clear();
@@ -95,6 +110,7 @@ public partial class ChatView : UserControl
     internal void Disconnect(string message)
     {
         client=null;
+        if(BookPage.Visibility==Visibility.Visible) ShowSection();
         Error(message);
         Enable();
     }
@@ -107,13 +123,15 @@ public partial class ChatView : UserControl
         Online.Visibility=Show(online);
         Access.IsEnabled=OpenRounds.IsEnabled=StartRound.IsEnabled=ResumeTable.IsEnabled=Save.IsEnabled=online && !Busy;
         New.IsEnabled=AddPerson.IsEnabled=OpenExamples.IsEnabled=Example.IsEnabled=Workbench.IsEnabled=online && !Busy;
-        GlobalDesk.IsEnabled=AddressBook.IsEnabled=online && !Busy;
+        GlobalDesk.IsEnabled=AddressBook.IsEnabled=BookPage.IsEnabled=online && !Busy;
+        Messages.IsEnabled=Contacts.IsEnabled=!Busy;
         Entries.IsEnabled=Conversation.IsEnabled=CloseEditor.IsEnabled=online && !Busy;
         Send.IsEnabled=online && !Busy && !string.IsNullOrWhiteSpace(Draft.Text);
     }
     private void Error(string message)
     {
-        if (Editor.Visibility==Visibility.Visible) Warning.Text=message;
+        if (BookPage.Visibility==Visibility.Visible) BookNotice.Text=message;
+        else if (Editor.Visibility==Visibility.Visible) Warning.Text=message;
         else { ErrorText.Text=message; ErrorPanel.Visibility=Visibility.Visible; }
     }
     private void DismissError(object sender,RoutedEventArgs e) => ErrorPanel.Visibility=Visibility.Collapsed;
@@ -245,8 +263,7 @@ public partial class ChatView : UserControl
     }
     private void ShowSection()
     {
-        Messages.Foreground=(Brush)FindResource(contacts?"Muted":"Mint");
-        Contacts.Foreground=(Brush)FindResource(contacts?"Mint":"Muted");
+        ShowAddressBook(false);
         Section.Text=contacts?"私聊群聊":"消息";
         SearchHint.Text=contacts?"搜索成员或标签":"搜索圆桌、议题或聊天";
         ContactActions.Visibility=Show(contacts);
@@ -282,9 +299,9 @@ public partial class ChatView : UserControl
     private static Entry TableCard(RecentTable table)
     {
         string time=table.Updated>0?DateTimeOffset.FromUnixTimeMilliseconds(table.Updated).LocalDateTime.ToString("MM/dd HH:mm"):"";
-        string meta=$"{table.Detail}  "+(table.Badge.Length>0?table.Badge:time);
+        string meta=(table.HasDraft?"草稿 · ":"")+$"{table.Detail}  "+(table.Badge.Length>0?table.Badge:time);
         return new(table.Peer,table.Title,table.Snippet==""?"还没有议题":Short(table.Snippet),
-            "桌","#164947","#7FE9DC",table.Updated,meta,table.Urgent);
+            table.Initial,"#164947","#7FE9DC",table.Updated,meta,table.Urgent);
     }
     private static bool Matches(Entry entry,string query)=>
         (entry.Title+" "+entry.Info+" "+entry.Meta).Contains(query,StringComparison.OrdinalIgnoreCase);

@@ -5,6 +5,16 @@ const dir = process.argv[2];
 if (!dir || !isAbsolute(dir)) throw new Error('请指定独立数据目录的绝对路径');
 const version = 1;
 const maxFrame = 32 * 1024;
+// Only the local plan editor carries all 40 steps at once. Both desktop and
+// wire clients put op first (or after v). Recheck the decoded op as well.
+const maxPlanFrame = 1024 * 1024;
+const planOps = new Set(['round.coop.save','round.coop.merge','round.coop.preview']);
+function planHeader(buffer,part) {
+  const header = buffer.length >= 128 ? buffer.subarray(0,128) :
+    Buffer.concat([buffer,part.subarray(0,128-buffer.length)]);
+  const op = /^\s*\{\s*(?:"v"\s*:\s*1\s*,\s*)?"op"\s*:\s*"([^"]+)"\s*[,}]/.exec(header.toString('utf8'))?.[1];
+  return planOps.has(op);
+}
 let ready = false;
 let pending = null;
 function send(packet) {
@@ -18,6 +28,10 @@ const core = new Core(dir, event => {
   else send(packet);
 });
 
+function failure(id,err) {
+  if (!(err instanceof CommandError)) throw err; // A broken journal must stop dispatch.
+  send({ type: 'reply', id, ok: false, code: err.code, error: err.message });
+}
 function handle(bytes) {
   let id = null;
   pending = [];
@@ -28,14 +42,21 @@ function handle(bytes) {
     if (typeof cmd?.id !== 'string' || !cmd.id || cmd.id.length > 100)
       throw new CommandError('INVALID', '缺少有效的命令号');
     id = cmd.id;
+    if (bytes.length > maxFrame && !planOps.has(cmd.op))
+      throw new CommandError('TOO_LARGE', '命令超过 32 KiB');
     if (cmd.v !== version) throw new CommandError('VERSION', '接口版本不兼容');
     if (!ready && cmd.op !== 'hello') throw new CommandError('HANDSHAKE', '请先握手');
     const data = core.command(cmd);
+    // A local hooks/list probe must not stall the hook pipe or other desks.
+    // Release the synchronous event buffer immediately, reply by command id.
+    if (data instanceof Promise) {
+      data.then(value=>send({ type:'reply',id,ok:true,data:value }),err=>failure(id,err));
+      return;
+    }
     ready = true;
     send({ type: 'reply', id, ok: true, data });
   } catch (err) {
-    if (!(err instanceof CommandError)) throw err; // A broken journal must stop dispatch.
-    send({ type: 'reply', id, ok: false, code: err.code, error: err.message });
+    failure(id,err);
   } finally {
     for (const item of pending) send(item);
     pending = null;
@@ -50,10 +71,12 @@ process.stdin.on('data', chunk => {
   while (from < chunk.length) {
     const end = chunk.indexOf(10, from);
     const part = chunk.subarray(from, end < 0 ? chunk.length : end);
-    if (!discarding && buffer.length + part.length > maxFrame) {
+    const length = buffer.length + part.length;
+    if (!discarding && length > maxFrame && (length > maxPlanFrame || !planHeader(buffer,part))) {
       discarding = true;
+      const message = planHeader(buffer,part) ? '协作计划超过 1 MiB' : '命令超过 32 KiB';
       buffer = Buffer.alloc(0);
-      send({ type: 'reply', id: null, ok: false, code: 'TOO_LARGE', error: '命令超过 32 KiB' });
+      send({ type: 'reply', id: null, ok: false, code: 'TOO_LARGE', error: message });
     }
     if (!discarding) buffer = Buffer.concat([buffer, part]);
     if (end < 0) return;

@@ -21,10 +21,11 @@ $utf8 = New-Object Text.UTF8Encoding($false, $true)
 $desktop = @('YuanTable.exe','YuanTable.dll','YuanTable.deps.json','YuanTable.runtimeconfig.json')
 $modules = @(
     'access','batch-evidence','batch-git','chat-engine','chat','codex-session','core','edit-git','edit-hook','edit-ledger','errors','hook-setup','journal','main','round-batches',
-    'round-advisor','round-approvals','round-cards','round-chat','round-choice','round-context','round-directives','round-division','round-executions','round-help','round-members','round-observer','round-plan','round-queue','round-requests','round-sidechat','round-wake','round-work','rounds',
+    'round-advisor','round-approvals','round-cards','round-chat','round-choice','round-consult','round-context','round-directives','round-division','round-executions','round-help','round-meeting','round-members','round-observer','round-plan','round-queue','round-requests','round-sidechat','round-wake','round-work','rounds',
     'session-wire','sidecar-setup','simulator','task-hook','task-notices','work-board','yt','relay/agy-card','relay/agy-desktop','relay/agy-sidecar','relay/index'
 ) | ForEach-Object { "core/$_.mjs" }
-$modules += 'core/relay/agy-card.ps1'
+$modules += @('core/relay/agy-card.ps1','core/participant.mjs','core/participant/SKILL.md','core/plugin-setup.mjs','core/round-cooperation.mjs',
+    'core/round-coordination.mjs','core/round-outcomes.mjs')
 $manifest = $desktop + $modules + @('tools/yt.mjs',$guide)
 
 # Fixed Windows SDK constants referenced by EmojiRaster.cs. Only those
@@ -127,7 +128,7 @@ function Assert-TrialContents([string]$Name, [byte[]]$Bytes) {
                 throw "检测到本机路径或受限文字 $Name"
             }
         }
-        if ($text -match 'DesktopSmoke|WorkPanelSmoke|AccessSmoke|--smoke|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|ghp_|github_pat_|xox[baps]-)[\w-]{20,}') {
+        if ($text -match 'DesktopSmoke|WorkPanelSmoke|AccessSmoke|TraySmoke|CheckWorkDraftsAsync|CheckTrayAsync|--probe-tray|--smoke|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|ghp_|github_pat_|xox[baps]-)[\w-]{20,}') {
             throw "检测到测试入口或疑似凭据 $Name"
         }
         # The standard .NET apphost includes an upstream PDB path and a GUID.
@@ -170,6 +171,8 @@ try {
         NUGET_PACKAGES = "$scratch\packages"
         TEMP = "$scratch\tmp"
         TMP = "$scratch\tmp"
+        # The SDK must not register this disposable CLI home in the user's PATH.
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = 'false'
         DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
         DOTNET_CLI_TELEMETRY_OPTOUT = '1'
         DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = 'true'
@@ -235,7 +238,8 @@ db.close();
     [IO.File]::WriteAllText("$release\tools\yt.mjs",$tool,$utf8)
     $usage = & $node "$release\tools\yt.mjs" --help
     if ($LASTEXITCODE -ne 0) { throw '试用版会外求助工具未通过加载检查。' }
-    if ($Portable -and @($usage -like '.\runtime\node\node.exe tools/yt.mjs *').Count -ne 3) {
+    if ($Portable -and (@($usage -like '.\runtime\node\node.exe tools/yt.mjs *').Count -ne 4 -or
+        @($usage -like '.\runtime\node\node.exe tools/yt.mjs meet *').Count -ne 1)) {
         throw '便携版会外求助工具的调用提示不正确。'
     }
     [IO.File]::Copy("$PSScriptRoot\$guide","$release\$guide")

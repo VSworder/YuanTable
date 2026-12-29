@@ -13,6 +13,7 @@ internal static class AccessSmoke
     {
         bool installed=false,enabled=false,reject=false;
         bool showHooks=false,codexHook=false,agyHook=false,approval=false;
+        bool unified=false;
         string hookProblem="";
         string codex=@"X:\fixture\codex.exe",agy=@"X:\fixture\language_server.exe";
         var calls=new List<string>();
@@ -26,6 +27,8 @@ internal static class AccessSmoke
             available=true,matched=installed,connected=false,configFile="fixture-config",componentDir="fixture-sidecar",
             backupDir="fixture-backup",installedBase=installed?"fixture-app":"",@base="fixture-app",node="fixture-node",
             problem="",canEnable=!enabled,canDisable=enabled,canUninstall=installed && !enabled,notice,
+            plugins=unified?new[]{new {id="codex",name="Codex",generation=2,live=true,pending=true,
+                legacy=true,participant=true,execution=true,approval=true,observed=false,problem=""}}:null,
             hooks=showHooks?new[] {
                 new {id="codex",name="Codex",installed=codexHook,problem="",configFile="codex-hooks",guarded=codexHook,approval},
                 new {id="agy",name="Antigravity App",installed=agyHook,problem=hookProblem,configFile="agy-hooks",guarded=false,approval=false}
@@ -48,6 +51,12 @@ internal static class AccessSmoke
             }
             var action=data.GetProperty("action").GetString()!;
             if(op=="access.preview") {
+                if(action=="plugin.codex.save") {
+                    var options=data.GetProperty("features");
+                    Check(options.GetProperty("participant").GetBoolean() &&
+                        !options.GetProperty("execution").GetBoolean() && !options.GetProperty("approval").GetBoolean(),
+                        "execution off excludes approval");
+                }
                 token=action+"-"+calls.Count;
                 return JsonSerializer.SerializeToElement(new {token,detail,confirmLabel="手动确认 "+action});
             }
@@ -66,7 +75,21 @@ internal static class AccessSmoke
             }
             return State("已处理 "+action+"，备份在 fixture-backup");
         }
-        var window=new AccessWindow(Send);
+        const string userHome=@"X:\工具 集\codex-home";
+        var child=new Dictionary<string,string?>(StringComparer.OrdinalIgnoreCase) {["Path"]=@"X:\Windows"};
+        Check(CoreClient.SupplyCodexHome(child,()=>null)=="" && child.Count==1,"unconfigured default home");
+        foreach(var invalid in new[]{@"relative",@"X:sessions",@"\\host\share",@"\\?\X:\profile",@"X:\foo:bar"})
+            Check(CoreClient.SupplyCodexHome(child,()=>invalid).Contains("默认目录") && child.Count==1,
+                "invalid registry path must not be injected");
+        Check(CoreClient.SupplyCodexHome(child,()=>throw new UnauthorizedAccessException()).Contains("无法读取")
+            && child.Count==1,"registry access failure must be visible");
+        var notice=CoreClient.SupplyCodexHome(child,()=>userHome);
+        Check(child["CODEX_HOME"]==userHome && child["Path"]==@"X:\Windows" && child.Count==2 &&
+            notice.Contains("Windows 用户变量"),"missing inherited home and CLI path");
+        child["codex_home"]=@"X:\explicit";
+        Check(CoreClient.SupplyCodexHome(child,()=>throw new IOException("unexpected registry read"))=="" &&
+            child["CODEX_HOME"]==@"X:\explicit","explicit profile must win even when unavailable");
+        var window=new AccessWindow(Send,notice);
         var root=(FrameworkElement)window.Content;
         void Layout()
         {
@@ -98,6 +121,7 @@ internal static class AccessSmoke
         try {
             window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
             Layout();
+            Check(window.CodexState.Text.Contains(notice),"home source must be visible");
             Check(calls.SequenceEqual(["access.status"]) && !window.Changed && window.Done.IsEnabled &&
                 window.Enable.IsEnabled && !window.Disable.IsEnabled && !window.Uninstall.IsEnabled &&
                 window.HookPanel.Visibility==Visibility.Collapsed,
@@ -177,6 +201,16 @@ internal static class AccessSmoke
             Click(HookButton(1,"hook.agy.remove"));
             Click(window.Confirm);
             Check(!codexHook && !agyHook && !installed,"remove remaining reminder");
+            unified=true;
+            Click(window.Refresh);
+            Layout();
+            Check(window.PluginPanel.Visibility==Visibility.Visible && window.HookPanel.Visibility==Visibility.Collapsed,
+                "only one plugin panel");
+            var plugins=window.PluginRows;
+            var p=(ContentPresenter)plugins.ItemContainerGenerator.ContainerFromIndex(0);
+            ((CheckBox)plugins.ItemTemplate.FindName("ExecutionOption",p)).IsChecked=false;
+            Click((Button)plugins.ItemTemplate.FindName("PluginSave",p));
+            Check(window.Confirm.Content.ToString()=="手动确认 plugin.codex.save","preview plugin features");
         }
         finally {window.Close();}
     }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {execFile,execFileSync} from 'node:child_process';
@@ -10,7 +11,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {Rounds} from '../src/core/rounds.mjs';
 import {codexIndex,pinCodex} from '../src/core/codex-session.mjs';
 import {handleHook,marker} from '../src/core/task-hook.mjs';
-import {editCommand} from '../src/core/yt.mjs';
+import {editCommand,cliDigest} from '../src/core/yt.mjs';
 import {boardTests} from './board-cases.mjs';
 import {wakeTests} from './wake.test.mjs';
 import {batchTests} from './batch-cases.mjs';
@@ -73,8 +74,13 @@ export function fixture(t,{separate=false,otherOrigin=false}={}) {
         guard('',{tool_name:'apply_patch',tool_input:{command:'*** Begin Patch\n*** Update File: '+file+'\n@@\n-x\n+y\n*** End Patch'}});
       const gate=Promise.withResolvers();
       signal.addEventListener('abort',()=>gate.reject(Error('中断')),{once:true});
-      calls.push({guard,edit,job,token,
-        cli:(...a)=>editCommand(args(...a),dir),
+      const direct=(...a)=>editCommand(args(...a),dir);
+      const preflight=(...a)=>guard(prefix+' '+a.map(v=>"'"+v.replaceAll("'","''")+"'").join(' '));
+      calls.push({guard,edit,job,token,direct,preflight,
+        async cli(...a){
+          if(!isApp && !['meet','result'].includes(a[0])) assert.deepEqual(await preflight(...a),{});
+          return direct(...a);
+        },
         async bind(){
           assert.deepEqual(await guard(prefix+' locks'),{});
           const {stdout}=await run(process.execPath,[cli,...args('locks')],{cwd:item.cwd,windowsHide:true});
@@ -117,6 +123,298 @@ export function fixture(t,{separate=false,otherOrigin=false}={}) {
   };
   return {dir,root,cwd,config,git,write,cmd,preview,send,start,restart,calls,seats};
 }
+
+test('Codex 协作逐条核对，命令进程无法连接管道仍能跨目录领取、提交和交接',async t=>{
+  const {dir,cwd,root,git,write,cmd,start}=fixture(t,{separate:true});
+  // Only the hook sees the live pipe. Give the separate CLI a copy of the
+  // registration whose pipe is unavailable, as in the desktop sandbox.
+  const base=path.join(dir,'isolated'),local=path.join(base,'simulation-data');
+  fs.mkdirSync(local,{recursive:true});
+  const cli=path.join(base,'core','yt.mjs');
+  fs.mkdirSync(path.dirname(cli));
+  fs.copyFileSync(path.resolve('src/core/yt.mjs'),cli);
+  let env=process.env;
+  const split=path.join(base,'sandbox-temp'),host=path.join(base,'AppData','Local','Temp');
+  if(process.platform==='win32') {
+    fs.mkdirSync(split);
+    fs.mkdirSync(host,{recursive:true});
+    t.mock.method(os,'tmpdir',()=>host);
+    env={...process.env,USERPROFILE:base,TEMP:split,TMP:split,TMPDIR:split};
+  }
+  const a=await start(0,'strict',root);
+  assert.match(a.job.prompt,/加密临时通道.*默认沙箱/);
+  const reg=JSON.parse(fs.readFileSync(path.join(dir,marker),'utf8'));
+  const key=cliDigest(a.token);
+  assert.equal(reg.editRoutes[key],'temp');
+  assert.match(reg.tempId,/^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(reg).includes(JSON.stringify(host).slice(1,-1)));
+  const save=value=>fs.writeFileSync(path.join(local,marker),JSON.stringify(value));
+  const act=async(...args)=>{
+    assert.deepEqual(await a.preflight(...args),{});
+    const {stdout}=await run(process.execPath,[cli,'--task',a.token,...args],{cwd,windowsHide:true,env});
+    return JSON.parse(stdout);
+  };
+  save({...reg,token:cliDigest(randomUUID())});
+  assert.deepEqual((await act('locks')).locks,[]);
+  assert.deepEqual((await act('edit','A')).group.files,['A']);
+  assert.deepEqual(await a.guard("Add-Content -LiteralPath '"+path.join(root,'A')+"' -Value 'visual'"),{});
+  write('A','visual');
+  await act('commit','A');
+  assert.deepEqual(await a.guard("git -C '"+root+"' commit --only -m visual -- A"),{});
+  git('commit','--only','-qm','visual','--','A');
+  assert.deepEqual((await act('release','A')).released[0].commits,[git('rev-parse','HEAD')]);
+  assert.ok(cmd('status').editRows.every(r=>r.done));
+  // Removing or forging the route cannot make the pipe grant an edit.
+  save({...reg,editRoutes:{}});
+  await assert.rejects(editCommand(['--task',a.token,'edit','B'],local),/未登记协作通道/);
+  save({...reg,editRoutes:{[key]:'pipe'}});
+  await assert.rejects(editCommand(['--task',a.token,'edit','B'],local),/写前钩子/);
+  save({...reg,tempId:cliDigest('unrelated')});
+  await assert.rejects(editCommand(['--task',a.token,'locks'],local),/临时目录.*未送达/);
+  save({...reg,tempId:undefined});
+  await assert.rejects(editCommand(['--task',a.token,'locks'],local),/临时目录登记/);
+  assert.deepEqual((await a.cli('locks')).locks,[]);
+  a.done();await tick();
+  if(process.platform==='win32') assert.deepEqual(fs.readdirSync(split),[]);
+});
+
+test('Codex 协作拒绝错误任务、替换参数、旧授权和重放，转向和停止清掉待用通道',async t=>{
+  const {start,cmd,seats}=fixture(t);
+  const a=await start(0,'strict');
+  const folder=(...args)=>path.join(os.tmpdir(),'YuanTable-'+cliDigest(['ask',a.token,cliDigest([a.token,...args])]));
+  const prefix=a.job.prompt.split('\n').find(line=>line.startsWith('& '));
+  const wrong=await a.guard(prefix.replace(a.token,cliDigest(randomUUID()))+' locks');
+  assert.equal(wrong.hookSpecificOutput.permissionDecision,'deny');
+  await a.bind();
+  await assert.rejects(a.direct('edit','A'),/写前钩子/);
+  assert.deepEqual(await a.preflight('edit','A'),{});
+  await assert.rejects(a.direct('edit','B'),/写前钩子/);
+  await assert.rejects(a.direct('commit','A'),/写前钩子/);
+  assert.deepEqual(await a.preflight('status'),{});
+  assert.equal(fs.existsSync(folder('edit','A')),false);
+  await assert.rejects(a.direct('edit','A'),/写前钩子/);
+  assert.deepEqual((await a.cli('edit','A')).group.files,['A']);
+  await assert.rejects(a.direct('edit','A'),/已使用/);
+  await a.cli('release','A');
+  assert.deepEqual(await a.preflight('edit','B'),{});
+  assert.ok(fs.existsSync(folder('edit','B')));
+  const change=cmd('steerPreview',{messageId:a.job.messageId,to:seats[0],text:'暂停添加内容'});
+  cmd('steer',{...change,confirmed:true});
+  assert.equal(fs.existsSync(folder('edit','B')),false);
+  await assert.rejects(a.direct('edit','B'),/写前钩子/);
+  assert.equal((await a.preflight('edit','B')).hookSpecificOutput.permissionDecision,'deny');
+  assert.deepEqual(await a.preflight('edit','B'),{});
+  await a.guard('',{hook_event_name:'Stop'});
+  assert.equal(fs.existsSync(folder('edit','B')),false);
+  await assert.rejects(a.direct('edit','B'),/写前钩子/);
+  assert.ok(cmd('status').editRows.every(r=>r.done));
+  a.done();await tick();
+});
+
+test('Codex 协作在钩子放行后仍须核对原生轮次，不能在下一轮领取编辑权',async t=>{
+  const {start,cmd}=fixture(t);
+  const a=await start(0,'strict');
+  await a.bind();
+  assert.deepEqual(await a.preflight('edit','A'),{});
+  fs.appendFileSync(a.job.item.file,row({type:'task_complete',turn_id:a.job.turn})+
+    row({type:'task_started',turn_id:randomUUID()}));
+  await assert.rejects(a.direct('edit','A'),/轮次|无法核实/);
+  assert.deepEqual(cmd('status').editRows,[]);
+  a.done();await tick();
+});
+
+test('自主协调沿用真实编辑交接，成果卡只读对应任务和提交的差异，不留副本',async t=>{
+  const {cmd,calls,seats,git,write}=fixture(t);
+  const act=(op,params={})=>cmd('coop.'+op,{stamp:cmd('coop.view').stamp,confirmed:true,...params});
+  const spec={goal:'验证',leader:seats[1],scope:'限测试文件',total:2,minutes:0,
+    members:seats.map(key=>({key,cap:2,bias:'正常'})),steps:[{no:1,to:seats[0],after:[],
+      goal:'只改 A',scope:'提交 A',acceptance:'核对提交',locked:true,gate:false,edit:'strict',repo:'',review:false}]};
+  act('approve',{token:act('preview',{spec}).token});
+  act('start',{token:act('runPreview',{organize:false,parallel:true}).token});
+  await tick();
+  const a=calls[0];
+  assert.ok(a,cmd('coop.view').info.reason);
+  await a.bind();
+  await a.cli('edit','A');
+  write('A','ready-v1');
+  await a.cli('commit','A');
+  git('commit','--only','-qm','one','--','A');
+  const commit=git('rev-parse','HEAD');
+  await a.cli('release','A');
+  a.done('【交付】R-001 v1 | 修改 A | 成功 | 无');await tick();
+  const result=cmd('coop.view'),card=result.outcome;
+  assert.equal(card?.state,'due',result.info.reason);
+  assert.deepEqual(card.parts[0].files,['A']);
+  assert.deepEqual(card.parts[0].commits,[commit]);
+  write('other','unrelated-commit');
+  git('commit','--only','-qm','other','--','other');
+  const args={card:card.stamp,version:1,no:1,commit};
+  assert.throws(()=>act('diff',{...args,commit:git('rev-parse','HEAD')}),/不属于/);
+  assert.throws(()=>act('diff',{...args,version:5}),/当前/);
+  const {diff}=act('diff',args);
+  assert.match(diff,/ready-v1/);
+  assert.doesNotMatch(diff,/unrelated-commit/);
+  assert.doesNotMatch(JSON.stringify(cmd('status')),/ready-v1/);
+  assert.equal(calls.length,1);
+});
+
+async function repairFile(t,{interleave='B',revert=false,manual=[],reuse=false,noCommit=false}={}) {
+  const {cmd,calls,seats,git,write,restart,dir}=fixture(t);
+  const act=(op,params={})=>cmd('coop.'+op,{stamp:cmd('coop.view').stamp,confirmed:true,...params});
+  const spec={goal:'验证累计差异',leader:seats[0],scope:'限测试',total:2,minutes:0,
+    members:seats.map(key=>({key,cap:2,bias:'正常'})),steps:[{no:1,to:seats[0],after:[],
+      goal:'改 A',scope:'提交 A',acceptance:'核对',locked:true,gate:false,edit:'strict',repo:'',review:false}]};
+  act('approve',{token:act('preview',{spec}).token});
+  const deliver=async(version,text,file='A')=>{
+    if(manual.includes(version)){
+      const {id,revision}=cmd('coop.view');
+      const work={kind:'task',to:seats[0],projectId:id,version:revision,stepNo:1};
+      const {token}=cmd('preview',{editMode:'strict',work});
+      cmd('send',{token,acceptWork:true,acceptQueue:true});
+    } else act('start',{token:act('runPreview',{organize:false,parallel:false}).token});
+    await tick();
+    const a=calls.at(-1);
+    await a.bind();await a.cli('edit',file);
+    if(!noCommit || version===1) {
+      write(file,text);await a.cli('commit',file);
+      git('commit','--only','-qm','step','--',file);
+    }
+    await a.cli('release',file);
+    a.done(manual.includes(version)?'完成':'【交付】R-001 v'+version+' | 提交 | 已核对 | 无');await tick();
+    if(manual.includes(version))act('collect');
+    return cmd('coop.view').outcome;
+  };
+  const first=await deliver(1,'base\nalpha\n');
+  if(reuse){
+    act('revise');act('save',{spec:{...spec,steps:[]}});
+    if(reuse!=='identical')Object.assign(spec.steps[0],{goal:'改 B',scope:'提交 B'});
+    act('approve',{token:act('preview',{spec}).token});
+  } else act('outcome',{card:first.stamp,version:1,action:'repair',no:1,feedback:'继续改'});
+  write(interleave,'foreign');
+  git('commit','--only','-qm','foreign','--',interleave);
+  const foreign=git('rev-parse','HEAD');
+  const current=await deliver(2,revert?'base':reuse?'second job':'base\nalpha\nbeta\n',reuse===true?'B':'A');
+  const params={card:current.stamp,version:2,no:1};
+  const diff=extra=>act('diff',{...params,...extra}).diff;
+  return {cmd,act,first,current,foreign,params,diff,restart,calls,dir};
+}
+
+for(const version of [1,2])test('累计差异保留手动与自动之间的返修，手动版本 '+version,async t=>{
+  const {current,diff,act,params,restart}=await repairFile(t,{manual:[version]});
+  assert.deepEqual(current.parts[0].revisions.map(r=>r.version),[1,2]);
+  const net=diff({cumulative:true});
+  assert.match(net,/\+alpha\n\+beta/);
+  act('outcome',{...params,action:'pass'});act('end');restart();
+  assert.equal(diff({archive:current.plan,cumulative:true}),net);
+});
+
+for(const reuse of [true,'identical'])test('累计差异不沿用删除后重建的同号任务 '+reuse,async t=>{
+  const {current,first,diff}=await repairFile(t,{manual:[1,2],reuse,interleave:'other'});
+  assert.equal(current.parts[0].revisions.length,1);
+  const {input,commits}=first.parts[0];
+  assert.throws(()=>diff({input,commit:commits[0]}),/不属于/);
+  const net=diff({cumulative:true});
+  assert.match(net,/\+second job/);assert.doesNotMatch(net,/\+alpha/);
+});
+
+test('末版只核验未提交不能声称累计到本版，仍可逐笔核对',async t=>{
+  const {diff,current,first}=await repairFile(t,{noCommit:true,interleave:'A'});
+  assert.deepEqual(current.parts[0].commits,[]);
+  assert.throws(()=>diff({cumulative:true}),/本版.*提交/);
+  const {input,commits}=first.parts[0];
+  assert.match(diff({input,commit:commits[0]}),/\+alpha/);
+});
+
+test('累计差异跨返修和无关提交，归档重开仍可只读查看，不能冒用旧版或其他计划',async t=>{
+  const {cmd,act,first,current,foreign,params,diff,restart,calls}=await repairFile(t);
+  const part=current.parts[0],[one,two]=part.revisions;
+  assert.deepEqual(one.commits,first.parts[0].commits);
+  assert.deepEqual(two.commits,part.commits);
+  const net=diff({cumulative:true});
+  assert.match(net,/\+alpha\n\+beta/);assert.doesNotMatch(net,/foreign|b\/B/);
+  assert.doesNotMatch(diff({commit:two.commits[0]}),/\+alpha/);
+  const single={input:one.input,commit:one.commits[0]};
+  assert.doesNotMatch(diff(single),/beta/);
+  assert.throws(()=>diff({commit:foreign}),/不属于/);
+  assert.throws(()=>diff({commit:single.commit}),/不属于/);
+  assert.throws(()=>diff({...single,cumulative:true}),/不能指定/);
+  assert.throws(()=>diff({card:first.stamp,version:1,cumulative:true}),/当前成果/);
+  const archive=current.plan;
+  assert.throws(()=>act('archive',{...params,archive}),/已结束/);
+  act('outcome',{...params,action:'pass'});act('end');restart();
+  const prior=cmd('status').outcomes;
+  assert.ok(prior.at(-1).archived && !prior[0].archived);
+  assert.equal(act('archive',{...params,archive}).outcome.state,'passed');
+  assert.throws(()=>diff({cumulative:true}),/当前成果/);
+  assert.throws(()=>diff({archive:'wrong',cumulative:true}),/已结束/);
+  assert.throws(()=>diff({archive,card:first.stamp,version:1,cumulative:true}),/已结束/);
+  assert.equal(diff({archive,cumulative:true}),net);
+  assert.doesNotMatch(diff({...single,archive}),/beta/);
+  assert.deepEqual(cmd('status').outcomes,prior);
+  assert.doesNotMatch(JSON.stringify(cmd('status')),/alpha|beta/);
+  assert.equal(calls.length,2);
+});
+
+test('同一文件夹入外部提交不生成累计差异，仍可逐笔查看',async t=>{
+  const {diff,current}=await repairFile(t,{interleave:'A'});
+  assert.throws(()=>diff({cumulative:true}),/其他提交改过同一文件/);
+  for(const r of current.parts[0].revisions)
+    assert.match(diff({input:r.input,commit:r.commits[0]}),/diff --git/);
+});
+
+test('返修撤销初稿时累计差异明确标为无净变化',async t=>{
+  const {diff}=await repairFile(t,{revert:true});
+  assert.match(diff({cumulative:true}),/无净变化/);
+});
+
+test('旧交接缺少文件证据时不以剩余提交代替累计差异，本版单笔仍可查',async t=>{
+  const {diff,current,dir}=await repairFile(t);
+  const [one,two]=current.parts[0].revisions;
+  const db=new DatabaseSync(path.join(dir,'test.db'));
+  try {
+    assert.equal(db.prepare("UPDATE edit_groups SET data=json_remove(data,'$.evidence') WHERE json_extract(data,'$.inputNumber')=?")
+      .run(one.input).changes,1);
+  } finally {db.close();}
+  assert.throws(()=>diff({cumulative:true}),/证据不完整/);
+  assert.throws(()=>diff({input:one.input,commit:one.commits[0]}),/证据不完整/);
+  assert.match(diff({commit:two.commits[0]}),/beta/);
+});
+
+test('严格协作可另行授权短会。持有文件权时不能开会或等待，咨询席不继承命令凭据',async t=>{
+  const {cmd,calls,seats}=fixture(t);
+  const p=cmd('preview',{editMode:'strict',work:{kind:'task',goal:'模拟',scope:'协作',acceptance:'验收',to:seats[0]},
+    meeting:{seats:[seats[1]],limit:1,wake:false}});
+  assert.equal(p.meeting.extra,1);
+  cmd('send',{token:p.token,acceptWork:true,acceptQueue:true,acceptMeeting:true});
+  await tick();
+  const a=calls[0],prefix=a.job.prompt.split('\n').find(s=>s.startsWith('& '));
+  assert.equal(a.job.prompt.split('--task ').length,2);
+  await a.bind();
+  await a.cli('edit','A');
+  assert.deepEqual(await a.guard(prefix+" meet '2' '技术问题'"),{});
+  await assert.rejects(a.cli('meet','2','技术问题'),/交接文件编辑权/);
+  assert.equal(calls.length,1);
+  await a.cli('release','A');
+  assert.deepEqual(await a.guard(prefix+" meet '2' '技术问题'"),{});
+  assert.equal((await a.cli('meet','2','技术问题')).maximum,1);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].token,undefined);
+  assert.doesNotMatch(calls[1].job.prompt,/--task|授权范围|任务前缀/);
+  await a.cli('edit','B');
+  assert.deepEqual(await a.guard(prefix+' result wait'),{});
+  await assert.rejects(a.cli('result','wait'),/持锁/);
+  assert.equal((await a.edit('A')).hookSpecificOutput.permissionDecision,'deny');
+  assert.deepEqual(await a.edit('B'),{});
+  await a.cli('release','B');
+  calls[1].done('独立意见');
+  await tick();
+  assert.deepEqual(await a.guard(prefix+' result'),{});
+  assert.equal((await a.cli('result')).answers[0].text,'独立意见');
+  a.done();
+  await tick();
+  assert.equal(cmd('status').active,false);
+  assert.equal(calls.length,2);
+});
 
 boardTests(fixture);
 wakeTests(fixture);
@@ -214,6 +512,34 @@ for(const dirty of [false,true]) test('跨桌同席持锁时可排队，'+(dirty
   }
 });
 
+test('跨仓协作等待审批越过原任务期限后，同一轮次同一命令仍只可执行一次',async t=>{
+  const {dir,root,cwd,config,cmd,seats,calls}=fixture(t,{separate:true});
+  config.approval=true;
+  const preview=cmd('preview',{nativeReview:true,editMode:'strict',targetRepo:root,
+    work:{kind:'task',to:seats[0],goal:'测试',scope:'只查编辑权',acceptance:'核对一次'}});
+  cmd('send',{token:preview.token,acceptWork:true,acceptQueue:true,acceptNativeReview:true});
+  for(let n=0;n<200 && !calls.length;n++) await delay(10);
+  const a=calls[0];
+  const command=a.job.prompt.split('\n').find(line=>line.startsWith('& '))+' locks';
+  const deadline=()=>JSON.parse(fs.readFileSync(path.join(dir,marker),'utf8')).until;
+  const old=deadline(),now=Date.now.bind(Date),offset=old-now()-2700;
+  assert.ok(offset>0);
+  t.mock.method(Date,'now',()=>now()+offset);
+  assert.deepEqual(await a.guard(command,{cwd}),{});
+  const result=a.guard(command,{cwd,hook_event_name:'PermissionRequest',tool_input:{command,sandbox_permissions:'require_escalated'}});
+  let card;
+  for(let n=0;n<200&&!card;n++){await delay(10);card=cmd('status').approvals[0];}
+  assert.ok(card && deadline()>old);
+  await delay(3200);
+  assert.ok(Date.now()>old && card.expiresAt>Date.now());
+  cmd('approvalDecide',{messageId:card.messageId,approvalId:card.id,choice:'allow',confirmed:true});
+  assert.equal((await result).hookSpecificOutput.decision.behavior,'allow');
+  assert.ok(Array.isArray((await a.direct('locks')).locks));
+  await assert.rejects(a.direct('locks'),/写前钩子/);
+  a.done();
+  await tick();
+});
+
 test('跨仓协作审批只匹配原目录与明确选定的 Git 根，转录别名不能代领审批',async t=>{
   const {root,cwd,config,preview,cmd,seats,calls}=fixture(t,{separate:true});
   config.approval=true;
@@ -246,6 +572,7 @@ test('跨仓协作审批只匹配原目录与明确选定的 Git 根，转录别
     assert.ok(card.escalated && card.command.includes('〔本轮凭据已隐藏〕') && !card.command.includes(a.token));
     cmd('approvalDecide',{messageId:card.messageId,approvalId:card.id,choice:'deny',confirmed:true});
     assert.equal((await response).hookSpecificOutput.decision.behavior,'deny');
+    await assert.rejects(a.direct('locks'),/写前钩子/);
   }
   a.done();
   await tick();
@@ -285,7 +612,7 @@ test('从首席起核对真实写前事件，跨引擎竞争同一文件，不�
   write('other','user not staged');
   const a=await start(0);
   assert.throws(()=>preview(1),/写前检查/);
-  await assert.rejects(a.cli('edit','A'),/写前钩子/);
+  await assert.rejects(a.direct('edit','A'),/写前钩子/);
   assert.equal((await a.edit('A')).hookSpecificOutput.permissionDecision,'deny');
   assert.deepEqual((await a.bind()).locks,[]);
   assert.equal((await a.guard('git add -- A',{cwd:path.join(dir,'other')})).hookSpecificOutput.permissionDecision,'deny');

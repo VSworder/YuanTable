@@ -141,6 +141,13 @@ export function boardProof(root,relative,expected) {
   return fileOperation(()=>inspect(root,relative,expected));
 }
 
+// One desk-wide sequence for file requests and plan deliveries. Older desks
+// have contiguous file request numbers and no counter.
+export function nextRequestId(t) {
+  t.requestSequence=Math.max(t.requestSequence??0,t.requests?.length??0)+1;
+  return 'R-'+String(t.requestSequence).padStart(3,'0');
+}
+
 function create(t,c) {
   check(c.from!==c.to,'请求方和执行席必须不同。');
   if(c.source!=null || c.from!=='user') {
@@ -149,7 +156,7 @@ function create(t,c) {
   }
   const limit=c.limit??6;
   check(Number.isSafeInteger(limit) && limit>=1 && limit<=100,'请求总次数须在 1 到 100 之间。');
-  const id='R-'+String((t.requests?.length??0)+1).padStart(3,'0');
+  const id=nextRequestId(t);
   const r={id,peer:t.peer,from:c.from,to:c.to,source:c.source,limit,used:0,
     goal:field(c.goal,'目标'),scope:field(c.scope,'授权范围'),acceptance:field(c.acceptance,'验收条件'),
     toRoot:workspace(t,c.to).stamp,fromRoot:c.from==='user'?null:workspace(t,c.from).stamp,

@@ -7,6 +7,7 @@ import {once} from 'node:events';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {inspectEdit} from '../src/core/edit-hook.mjs';
+import {cliDigest} from '../src/core/yt.mjs';
 import {hookSeat,hookTranscript,handleHook,pipePath,promptProof,turnProof,marker} from '../src/core/task-hook.mjs';
 
 const codex=(name,command)=>({tool_name:name,tool_input:{command}});
@@ -17,6 +18,7 @@ const deny={op:'forbidden',files:[]},unknown={op:'unknown',files:[]};
 const token=randomBytes(32).toString('hex');
 const quoted=s=>"'"+s.replaceAll("'","''")+"'";
 const cli='& '+quoted(process.execPath)+' '+quoted(path.resolve('src/core/yt.mjs'))+' --task '+token;
+const codexCli=(...args)=>({op:'cli',files:[],editKey:cliDigest(token),stamp:cliDigest([token,...args])});
 
 test('反重力更新界面状态仅放行原生单项文本，不能当成 CLI 握手',()=>{
   const inspect=(name,args)=>inspectEdit('agy',agy(name,args));
@@ -117,11 +119,11 @@ test('工具声明的第二个命令目录无法替换原生 cwd，纯读取仍�
 
 test('明确的 CLI、简单文件操作、只读命令与需决策的脚本分开，命令不转发',()=>{
   for(const op of ['edit','locks','commit','checkpoint','release','status','inspect','announce','request','submit','resolve']) {
-    assert.deepEqual(shell(cli+' '+op+" 'my file'"),{op:'cli',files:[]});
+    assert.deepEqual(shell(cli+' '+op+" 'my file'"),codexCli(op,'my file'));
   }
-  assert.deepEqual(shell(cli+" announce '允许 git push? 仅讨论' '半成品'"),{op:'cli',files:[]});
-  assert.deepEqual(shell(cli+' submit D-1-1 A "说明"'),{op:'cli',files:[]});
-  assert.deepEqual(shell(cli+' status'),{op:'cli',files:[]});
+  assert.deepEqual(shell(cli+" announce '允许 git push? 仅讨论' '半成品'"),codexCli('announce','允许 git push? 仅讨论','半成品'));
+  assert.deepEqual(shell(cli+' submit D-1-1 A "说明"'),codexCli('submit','D-1-1','A','说明'));
+  assert.deepEqual(shell(cli+' status'),codexCli('status'));
   assert.deepEqual(shell(cli.replace(token,'short')+' status'),deny);
   assert.deepEqual(shell(cli+' unknown'),deny);
   assert.deepEqual(shell('node "D:\\test\\yt.mjs" --task '+token+' locks'),deny);
@@ -262,7 +264,7 @@ for(const id of ['codex','agy']) {
     assert.deepEqual(seen.at(-1),{...envelope,seat:alternate,edit:{op:'git',files:['示例 文件'],cwd:path.resolve('.')}});
     response='ok';
     assert.deepEqual(await run(command(id,cli+' locks')),{});
-    assert.deepEqual(seen.at(-1),{...envelope,edit:{op:'cli',files:[],cwd:base}});
+    assert.deepEqual(seen.at(-1),{...envelope,edit:{...(id==='codex'?codexCli('locks'):{op:'cli',files:[]}),cwd:base}});
     assert.deepEqual(await run(command(id,'git status')),{});
     assert.equal(seen.length,3);
     const edit=id==='codex'?codex('apply_patch','*** Begin Patch\n*** Add File: A\n+SECRET\n*** End Patch'):

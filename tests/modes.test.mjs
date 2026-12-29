@@ -62,7 +62,7 @@ test('闲聊不强制首席收尾，切换不增加调用，议题携带两条�
   assert.equal(calls.length,3);
   await send({text:'选方案',order:[a],quotes:[2,4],history:'current'},'【共识】先试验');
   assert.deepEqual(calls.at(-1).included,[2,4,5]);
-  assert.match(calls.at(-1).prompt,/切至议题讨论/);
+  assert.match(calls.at(-1).prompt,/转入议题讨论/);
   assert.match(calls.at(-1).prompt,/引用 #2、#4/);
   assert.deepEqual(cmd('work').decisions,[]);
   assert.throws(()=>cmd('decide',{text:'决定',sources:[2,2]}),/不同/);
@@ -72,9 +72,9 @@ test('闲聊不强制首席收尾，切换不增加调用，议题携带两条�
   restart();
   assert.deepEqual(cmd('work').decisions,[{number:7,text:'先试验，不发布',sources:[2,6]}]);
   await send({order:[b],text:'如何验证'});
-  assert.match(calls.at(-1).prompt,/用户决定（引用 #2、#6）：先试验，不发布/);
+  assert.match(calls.at(-1).prompt,/用户决定（引用 #2、#6）\n先试验，不发布/);
   await send({order:[b],text:'还有什么'});
-  assert.doesNotMatch(calls.at(-1).prompt,/先试验，不发布|切至议题讨论/);
+  assert.doesNotMatch(calls.at(-1).prompt,/先试验，不发布|转入议题讨论/);
   assert.equal(calls.length,6);
 });
 

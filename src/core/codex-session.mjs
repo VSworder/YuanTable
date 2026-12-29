@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { uuid } from './relay/index.mjs';
-import { check } from './errors.mjs';
+import { check,quotaCode } from './errors.mjs';
 
 function npmExecutables(root) {
   const modules=path.join(root,'node_modules','@openai');
@@ -68,13 +68,34 @@ function head(file, size) {
   check(row.type==='session_meta' && uuid.test(row.payload.id),'无法核对 Codex 会话头。');
   return row.payload;
 }
+// SQLite immutable readers ignore committed WAL frames. Use the live read-only
+// view when both sidecars exist. A normal open of a closed WAL database can
+// create -wal/-shm, so reserve immutable for a stable, idle index.
+function indexView(file) {
+  const stat=suffix=>fs.statSync(file+suffix,{bigint:true,throwIfNoEntry:false});
+  const main=stat(''),wal=stat('-wal'),shm=stat('-shm'),journal=stat('-journal');
+  check(main?.isFile() && (!wal || wal.isFile()) && (!shm || shm.isFile()) &&
+    !(wal?.size && !shm) && (!journal || (journal.isFile() && !wal && !shm)),
+    'Codex 分段索引正在更新或日志不完整，请稍后刷新。');
+  // In rollback mode SQLite itself must arbitrate locks and hot journals.
+  // PERSIST may leave a nonempty journal even after a clean shutdown.
+  if(journal) return {live:true,stamp:[main.dev,main.ino,journal.ino]};
+  const live=!!(wal && shm);
+  return {live,stamp:live ? [main.dev,main.ino,wal.ino,shm.ino] :
+    [main.dev,main.ino,main.size,main.mtimeNs,main.ctimeNs,wal?.ino,shm?.ino]};
+}
+
 // A resumed desktop thread may have many files named <thread>_<segment>.jsonl.
 // The second UUID names a file, never a separate conversation. Only Codex's index
 // can identify the active segment. A newer modification date isn't sufficient.
 function currentFile(state, id) {
-  const db=new DatabaseSync(pathToFileURL(fs.realpathSync(state)).href+'?mode=ro&immutable=1',{readOnly:true});
+  const file=fs.realpathSync.native(state);
+  const before=indexView(file);
+  const uri=pathToFileURL(file).href+'?mode=ro'+(before.live?'':'&immutable=1');
+  const db=new DatabaseSync(uri,{readOnly:true});
   try {
     const row=db.prepare('SELECT rollout_path FROM threads WHERE id=? AND archived=0').get(id);
+    check(isDeepStrictEqual(before,indexView(file)),'Codex 分段索引已变化，请刷新会话。');
     check(row?.rollout_path && path.isAbsolute(row.rollout_path),'Codex 未登记当前分段。');
     return fs.realpathSync.native(row.rollout_path);
   } finally { db.close(); }
@@ -83,6 +104,49 @@ function verifySegment(item) {
   if (!item.state) return;
   check(path.relative(currentFile(item.state,item.id),fs.realpathSync.native(item.file))==='',
     'Codex 当前分段发生变化，请刷新会话再核对。');
+}
+
+// Codex may archive the original rollout in place, days before the current
+// segment. Its original name anchors the seat; it is never a delivery target.
+function segmentOrigin(base,archives=[]) {
+  check(base.length<=1 && archives.length<=1,'Codex 首段记录不唯一。');
+  if(!archives.length) return base[0]?.file;
+  const original=archives[0].slice(0,-'.zst'.length);
+  if(base.length) {
+    check(base[0].file===original,'Codex 首段与归档不匹配。');
+    return original;
+  }
+  const fd=fs.openSync(archives[0],'r');
+  try {
+    const magic=Buffer.alloc(4);
+    check(fs.readSync(fd,magic,0,4,0)===4 && magic.readUInt32LE()===0xfd2fb528,
+      '无法核对 Codex 首段归档格式。');
+  } finally {fs.closeSync(fd);}
+  return original;
+}
+
+// Older releases used the active segment as the identity anchor when the
+// first rollout was compressed. Keep the evidence ephemeral and separate
+// from the current delivery target. Only inspect a path with a saved key.
+const indexedSegments=new WeakMap();
+export function legacyCodexSeats(item,known) {
+  if(item.problem || !item.originFile || !item.state) return [];
+  const seats=[];
+  for(const name of indexedSegments.get(item)?.values()??[]) {
+    const originFile=name.endsWith('.zst')?name.slice(0,-4):name;
+    const candidate={...item,originFile};
+    if(!known(candidate)) continue;
+    try {
+      if(originFile!==name) segmentOrigin([],[name]);
+      else if(name!==item.file) {
+        const meta=head(name,fs.statSync(name).size);
+        if(meta.id!==item.id || (meta.session_id && meta.session_id!==item.id) ||
+          meta.cwd!==item.cwd || meta.source?.subagent || meta.source==='subagent') continue;
+      }
+      seats.push(candidate);
+    } catch { /* No verified match. The saved seat remains unavailable. */ }
+  }
+  return seats;
 }
 
 export function codexIndex(home, exe) {
@@ -94,13 +158,24 @@ export function codexIndex(home, exe) {
     if (row.thread_name) titles.set(row.id,row.thread_name);
   }
   const root = path.join(home,'sessions');
-  const groups=new Map();
+  const groups=new Map(),archives=new Map(),segments=new Map();
   for (const entry of fs.readdirSync(root,{recursive:true,withFileTypes:true})) {
-    if (!entry.isFile() || !/^rollout-.*\.jsonl$/.test(entry.name)) continue;
-    const file = path.join(entry.parentPath,entry.name);
-    const match=entry.name.match(/-([0-9a-f-]{36})(?:_([0-9a-f-]{36}))?\.jsonl$/i);
+    if (!entry.isFile() || !entry.name.startsWith('rollout-')) continue;
+    const match=entry.name.match(/-([0-9a-f-]{36})(?:_([0-9a-f-]{36}))?\.jsonl(\.zst)?$/i);
     if (!match || !uuid.test(match[1]) || (match[2] && !uuid.test(match[2]))) continue;
-    const [,id,segment]=match;
+    const [,id,segment,compressed]=match;
+    const file = path.join(entry.parentPath,entry.name);
+    if(segment) {
+      if(!segments.has(id)) segments.set(id,new Map());
+      const entries=segments.get(id),key=compressed?file.slice(0,-4):file;
+      if(!compressed || !entries.has(key)) entries.set(key,file);
+    }
+    if(compressed) {
+      if(segment) continue;
+      if(!archives.has(id)) archives.set(id,[]);
+      archives.get(id).push(file);
+      continue;
+    }
     if (!groups.has(id)) groups.set(id,[]);
     groups.get(id).push({file,segment});
   }
@@ -113,11 +188,11 @@ export function codexIndex(home, exe) {
         item.state=path.join(home,'state_5.sqlite');
         const active=currentFile(item.state,id);
         const matches=files.filter(f=>path.relative(fs.realpathSync.native(f.file),active)==='');
-        check(matches.length===1 && matches[0].segment && base.length<=1,
+        check(matches.length===1 && matches[0].segment,
           '无法核对 Codex 当前分段，请刷新会话。');
         item.file=matches[0].file;
-        // Keep the pre-segmentation table key so existing tickets remain accessible.
-        item.originFile=base[0]?.file;
+        item.originFile=segmentOrigin(base,archives.get(id));
+        indexedSegments.set(item,segments.get(id));
       } else if (base.length!==1) item.problem='检测到重复会话编号';
       const stat = fs.statSync(item.file);
       const meta = head(item.file,stat.size);
@@ -133,6 +208,10 @@ export function codexIndex(home, exe) {
   return results;
 }
 const hash = value => createHash('sha256').update(value).digest('hex');
+// A replacement log is a valid baseline for a *fresh* preview. Appended
+// rewind markers, however, invalidate earlier contexts and open receipts.
+const rewind = p => p.type==='thread_rolled_back' || p.type==='thread_reverted';
+const historyChanged='Codex 原会话记录已撤回、截断或替换，请核对原窗口，勿重复发送。';
 function events(raw) {
   check(raw.endsWith('\n'),'Codex 记录尚未写完。');
   return raw.trimEnd().split('\n').filter(line=>line.includes('"event_msg"')||line.includes('"turn_context"'))
@@ -166,6 +245,29 @@ function* recentEvents(file,size) {
     check(!floor,'Codex 上轮记录超过 32 MiB 核对范围，请在原窗口完成一轮简短对话后重试。');
   } finally { fs.closeSync(fd); }
 }
+// Check only the currently active, direct user turn. No prompt or transcript
+// is returned to the consultation service.
+export function directCodexTurn(item) {
+  verifySegment(item);
+  let user=false,turn;
+  for(const {type,payload:p} of recentEvents(item.file,fs.statSync(item.file).size)) {
+    if(type!=='event_msg') continue;
+    if(rewind(p) || ['task_complete','turn_aborted'].includes(p.type)) return;
+    if(p.type==='task_started') {
+      const via=p.turn_attribution?.turn_trigger;
+      if(user && (!turn || turn===p.turn_id) && ['composer','user','user_input','user_message'].includes(via))
+        return p.turn_id;
+      return;
+    }
+    if(p.type==='user_message' || p.type==='item_completed' && p.item?.type==='UserMessage') {
+      const text=p.type==='user_message'?p.message:p.item.content?.[0]?.text;
+      if(typeof text!=='string' || !text.trim() || /^\s*【(?:圆桌|YuanTable)/.test(text) ||
+          p.thread_id && p.thread_id!==item.id || turn && p.turn_id && p.turn_id!==turn) return;
+      turn??=p.turn_id;
+      user=true;
+    }
+  }
+}
 function lastContext(file,size,held,allowBusy) {
   const busy='Codex 正忙或上轮未确认结束，请先在原窗口核对。';
   let end;
@@ -178,6 +280,7 @@ function lastContext(file,size,held,allowBusy) {
       return p;
     }
     if(type!=='event_msg') continue;
+    check(!rewind(p),'Codex 撤回后尚无可核对的新一轮上下文，请在原窗口完成一轮再预览。');
     const terminal=p.type==='task_complete' || p.type==='turn_aborted';
     if(end) {
       // Never borrow the preceding turn's model or permissions.
@@ -338,6 +441,7 @@ function sameExecContext(ctx,s) {
 // newer, incompatible snapshot to find a more convenient match.
 function priorSettings(item,size) {
   for(const {type,payload:p} of recentEvents(item.file,size)) {
+    if(type==='event_msg' && rewind(p)) return;
     if(type==='event_msg' && p.type==='thread_settings_applied')
       return p.thread_id===item.id ? p.thread_settings : undefined;
   }
@@ -450,13 +554,14 @@ function checkHandoff(rows,item,begin,end,prompt,queued,pinSize) {
 function receiptState(item,pin,prompt,queued,sealing=false) {
   verifySegment(item);
   const st = fs.statSync(item.file), n = st.size-pin.size;
-  check(st.ino===pin.ino && st.birthtimeMs===pin.birthtimeMs && n>=0 && n<=8*1024*1024 &&
-    hash(slice(item.file,Math.max(0,pin.size-1024),Math.min(pin.size,1024)))===pin.anchor,
-    'Codex 记录已替换或超出核对上限。');
+  check(st.ino===pin.ino && st.birthtimeMs===pin.birthtimeMs && n>=0 &&
+    hash(slice(item.file,Math.max(0,pin.size-1024),Math.min(pin.size,1024)))===pin.anchor,historyChanged);
+  check(n<=8*1024*1024,'Codex 记录超出核对上限。');
   if (!n) return {};
   const raw=slice(item.file,pin.size,n);
   if (!raw.endsWith('\n')) return {};
   const rows=sealing?raw.slice(0,-1).split('\n').map(line=>JSON.parse(line)):events(raw);
+  check(!rows.some(r=>r.type==='event_msg' && rewind(r.payload)),historyChanged);
   const list = rows.filter(r=>r.type==='event_msg').map(r=>r.payload)
     .map(p=>p.type==='item_completed' && p.item?.type==='UserMessage' ?
       {type:'user_message',message:p.item.content?.length===1 ? p.item.content[0].text : null,
@@ -471,6 +576,11 @@ function receiptState(item,pin,prompt,queued,sealing=false) {
   check(user.type==='user_message' && user.message===prompt &&
     ((!queued && !user.thread) || (user.thread===item.id && user.turn===begin.turn_id)),
     'Codex 原文或输入轮次不匹配，请核对插话或中断。');
+  if(!end || end.type==='turn_aborted') {
+    const error=rows.findLast(r=>r.type==='event_msg' && r.payload.type==='error')?.payload;
+    if(error && (!error.turn_id || error.turn_id===begin.turn_id) && (!error.thread_id || error.thread_id===item.id))
+      check(![error.codex_error_info,error.error?.code,error.code].some(quotaCode),'Codex 报告额度耗尽。','usage_limit_reached');
+  }
   if (!end) return {turn:begin.turn_id};
   check(end.type==='task_complete' && begin.turn_id===end.turn_id &&
     typeof end.last_agent_message==='string' && end.last_agent_message.trim(),
@@ -539,8 +649,12 @@ export async function queueCodex(item,pin,prompt,signal,options,progress) {
     const current=writerState(item);
     check(current.held && JSON.stringify(current.writer)===JSON.stringify(pin.writer),
       'Codex 原进程已离开或变化，已入队消息可能稍后执行。');
-    const size=fs.statSync(item.file).size;
-    if (size===lastSize && !candidate) continue;
+    const {size,ino,birthtimeMs}=fs.statSync(item.file);
+    check(ino===pin.ino && birthtimeMs===pin.birthtimeMs && size>=lastSize,historyChanged);
+    if (size===lastSize && !candidate) {
+      verifySegment(item);
+      continue;
+    }
     lastSize=size;
     const state=receiptState(item,pin,prompt,true);
     if (state.turn && !received) {
@@ -583,7 +697,7 @@ export async function resumeCodex(item, pin, prompt, signal, {exe,env=process.en
     ...flags,'resume',item.id,'-'];
   return new Promise((resolve,reject)=>{
     const child = spawn(exe,args,{cwd:item.cwd,env,signal,windowsHide:true,shell:false,stdio:['pipe','pipe','pipe']});
-    let raw='', error, thread, final, done=false,detail='',failed=false;
+    let raw='', error, thread, final, done=false,detail='',failed=false,exhausted=false;
     child.stderr.setEncoding('utf8').on('data',chunk=>{detail=(detail+chunk).slice(-8192);});
     const fail = message => { error ??= new Error(message); child.kill(); };
     child.on('error',()=>{error ??= new Error('Codex 启动失败或已中断。');});
@@ -604,6 +718,7 @@ export async function resumeCodex(item, pin, prompt, signal, {exe,env=process.en
         if (r.type==='item.completed' && r.item?.type==='agent_message') final=r.item.text;
         if (r.type==='turn.completed') done=true;
         if (r.type==='turn.failed' || r.type==='error') {
+          if([r.error?.code,r.error?.type,r.code,r.codex_error_info].some(quotaCode)) exhausted=true;
           detail=(detail+'\n'+String(r.error?.message ?? r.message ?? '')).slice(-8192);
           failed=true;
         }
@@ -612,6 +727,7 @@ export async function resumeCodex(item, pin, prompt, signal, {exe,env=process.en
     child.on('close', code=>{
       if (error) return reject(error);
       try {
+        check(!exhausted || signal.aborted || thread!==item.id,'Codex 报告额度耗尽。','usage_limit_reached');
         check(!signal.aborted && !failed && code===0 && thread===item.id && done && final && !raw.trim(),
           codexFailure(detail,code,thread,done,final));
         check(codexReceipt(item,pin,prompt)===final,'Codex 返回内容与原会话不符。');

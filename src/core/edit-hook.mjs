@@ -2,6 +2,7 @@
 // lines, commit messages or tokens to the desk. This is a coordination hook,
 // not a shell interpreter or a replacement for a filesystem sandbox.
 import path from 'node:path';
+import {createHash} from 'node:crypto';
 
 const action=(op,files=[])=>({op,files});
 const forbidden=()=>action('forbidden');
@@ -132,8 +133,9 @@ function powershell(cmd,args) {
 const basename=s=>path.win32.basename(s).toLowerCase().replace(/\.exe$/,'');
 const sameFile=(actual,expected)=>typeof actual==='string' && path.isAbsolute(actual) && !path.relative(expected,actual);
 const cliFile=path.join(import.meta.dirname,'yt.mjs');
+const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const containsWrite=/(?:^|[^\w-])(?:git|add-content|set-content|out-file|remove-item|copy-item|move-item|rename-item|new-item|apply_patch|rm|mv|cp|del|tee|touch|sc|ac|ni|rd|ren|copy|move|erase)(?=[^\w-]|$)|[>]/i;
-function shell(command) {
+function shell(command,codex=false) {
   if(typeof command!=='string' || !command.trim()) return forbidden();
   const line=command.trim(),tokens=words(line);
   // A variable or malformed path isn't evidence of a write. Compound
@@ -142,13 +144,25 @@ function shell(command) {
     !/[\r\n;\x60&|<>(){}]/.test(line)) return null;
   if(!tokens) return containsWrite.test(line)?forbidden():unknown();
   const [executable,...args]=tokens,cmd=basename(executable);
+  if(cmd==='node' && args[1]==='--consult') {
+    if(!sameFile(executable,process.execPath) || !sameFile(args[0],cliFile) ||
+       !(args.length===3 && args[2]==='list' || args.length===4 && /^[a-f0-9]{12}$/.test(args[2]))) return forbidden();
+    return {op:'consult',stamp:digest(args.slice(1))};
+  }
   if(cmd==='node' && basename(args[0]??'')==='yt.mjs' && args[1]==='--task') {
     // The desktop emits the full paths of the engine and CLI. An unrelated
     // script called yt.mjs must never count as the task's first handshake.
-    return sameFile(executable,process.execPath) && sameFile(args[0],cliFile) &&
-      /^[a-f0-9]{64}$/.test(args[2]) && ['edit','locks','commit','checkpoint','release',
-        'status','inspect','announce','request','submit','resolve'].includes(args[3])?
-      action('cli'):forbidden();
+    if(!sameFile(executable,process.execPath) || !sameFile(args[0],cliFile) || !/^[a-f0-9]{64}$/.test(args[2])) return forbidden();
+    if(args[3]==='meet' || args[3]==='result') {
+      // Bind exactly the command arguments without forwarding them to a
+      // hook listener. Only the short-lived task CLI may present the text.
+      return {...action('cli'),meeting:digest(args.slice(2))};
+    }
+    if(!['edit','locks','commit','checkpoint','release',
+        'status','inspect','announce','request','submit','resolve'].includes(args[3])) return forbidden();
+    // The native hook names the task and exact argv without sending the
+    // capability, operation arguments or command text over its pipe.
+    return codex?{...action('cli'),editKey:digest(args[2]),stamp:digest(args.slice(2))}:action('cli');
   }
   if(cmd==='git') return git(args);
   if(executable.toLowerCase()==='start-sleep' && args.length===2 &&
@@ -181,7 +195,7 @@ export function inspectEdit(engine,input) {
   if(engine==='codex') {
     const {tool_name:name,tool_input:args}=input;
     if(name==='apply_patch') return patch(args?.command);
-    if(name==='Bash' || name==='exec_command') return checkToolCwd(input.cwd,args,shell(args?.command??args?.cmd));
+    if(name==='Bash' || name==='exec_command') return checkToolCwd(input.cwd,args,shell(args?.command??args?.cmd,true));
     if(name==='Read' || name==='read_file') return checkToolCwd(input.cwd,args,read(args?.file_path??args?.path));
     if(name==='Edit' || name==='Write') return paths('write',[args?.file_path]);
     if(['update_plan','list_mcp_resources','list_mcp_resource_templates','read_mcp_resource','view_image',

@@ -79,6 +79,47 @@ test('预存的暂存项不丢失，拒绝整批夹带、跳过检查和未提�
   assert.throws(()=>createEditBase(root,['B']),/被跳过/);
 });
 
+test('已按 CRLF 提交的文件在自动换行环境下可领权、提交和交接，真实改动仍拦截',t=>{
+  const {root,git,write,head}=repo(t);
+  const files=['A[1]','B'];
+  write('A[1]','first\r\n');write('B','second\n');
+  git('commit','--only','-qm','seed different endings','--',...files);
+  git('config','core.autocrlf','true');
+  fs.unlinkSync(path.join(root,'B'));
+  git('restore','--worktree','--','B');
+  assert.equal(fs.readFileSync(path.join(root,'B'),'utf8'),'second\r\n');
+  const blob=git('rev-parse',':A[1]');
+  assert.equal(git('hash-object','--no-filters','--','A[1]'),blob);
+  assert.notEqual(git('hash-object','--','A[1]'),blob);
+  assert.equal(git('status','--porcelain'),'');
+  const index=path.join(root,'.git','index'),prior=fs.readFileSync(index);
+  const base=createEditBase(root,files);
+  assert.deepEqual(verifyEditRelease(root,base,files),{commits:[]});
+  assert.deepEqual(fs.readFileSync(index),prior);
+  write('B','modify\r\n');
+  assert.throws(()=>createEditBase(root,files),/未提交/);
+  write('B','second\r\n');
+  write('A[1]','first\n');
+  assert.throws(()=>createEditBase(root,files),/未提交/);
+  write('A[1]','first\r\nnext\r\n');
+  assert.throws(()=>verifyEditRelease(root,base,files,base.head),/未提交/);
+  git('add','--','A[1]');
+  assert.throws(()=>createEditBase(root,files),/暂存/);
+  git('commit','--only','-qm','append','--','A[1]');
+  assert.deepEqual(verifyEditRelease(root,base,files,base.head),{commits:[head()]});
+});
+
+test('原始字节相同但 Git 强制规范换行并报告差异时仍拒绝编辑',t=>{
+  const {root,git,write}=repo(t);
+  write('A','old\r\n');
+  git('commit','--only','-qm','seed CRLF','--','A');
+  write('.gitattributes','A text eol=lf\n');
+  fs.utimesSync(path.join(root,'A'),1_700_000_000,1_700_000_000);
+  assert.equal(git('hash-object','--no-filters','--','A'),git('rev-parse',':A'));
+  assert.equal(git('diff','--name-only','--','A'),'A');
+  assert.throws(()=>createEditBase(root,['A']),/未提交/);
+});
+
 test('按字面路径查询 HEAD 版本，不混入工作树、暂存区或嵌套仓库',t=>{
   const {root,git,write,head}=repo(t);
   const initial=head();

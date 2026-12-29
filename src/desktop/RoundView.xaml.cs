@@ -26,26 +26,37 @@ public partial class RoundView : UserControl
     }
     private record Post(string Author,string Text,long Time,string Speaker,string? RespondingTo,bool Withdrawn,int Number,int? Quote,string? Kind,
         bool Private,int[]? Quotes,int[]? Sources,int? ReplyTo,string[]? ChatIds=null,string? ChatDelivery=null,string? Mode=null,string? QueueId=null,
-        string? BatchId=null,string? Channel=null)
+        string? BatchId=null,string? Channel=null,string? ShortPeer=null,string? CommandNotice=null,string? Coordination=null)
     {
         public Directive[] Commands {get; init;}=[];
+        public CooperationWindow.Outcome[] Outcomes {get; init;}=[];
+        public bool HasCommandNotice=>Private && Kind=="report" && !Withdrawn && !string.IsNullOrEmpty(CommandNotice);
+        public Visibility CommandNoticeVisibility=>HasCommandNotice?Visibility.Visible:Visibility.Collapsed;
         public Visibility CanQuote=>Withdrawn || Private?Visibility.Collapsed:Visibility.Visible;
+        public Visibility CanAnnounce=>Author=="user" && Kind=="decision" && !Private && !Withdrawn?Visibility.Visible:Visibility.Collapsed;
         public Visibility CanCorrect=>Author=="user" && !Private && !Withdrawn?Visibility.Visible:Visibility.Collapsed;
         public bool StartsTopic=>Mode=="topic" && Author=="user" && Kind=="question" && !Private && !Withdrawn;
         public Visibility TopicVisibility=>StartsTopic?Visibility.Visible:Visibility.Collapsed;
         public string TopicLabel=>StartsTopic?$"──　议题 #{Number}　"+Text.Split('\n',2)[0].Trim():"";
-        public Visibility CanMember=>Withdrawn || Author=="user" || Private && Kind!="report"?Visibility.Collapsed:Visibility.Visible;
+        public Visibility CanMember=>Withdrawn || Author is "user" or "external" || Private && Kind!="report"?Visibility.Collapsed:Visibility.Visible;
+        public Visibility CanVisitMeeting=>!string.IsNullOrEmpty(ShortPeer) && (Kind=="meetingQuestion" ||
+            Kind=="task" && Private)?Visibility.Visible:Visibility.Collapsed;
+        public string MeetingLink=>Kind=="meetingQuestion"?"回原桌":"查看短会";
         public bool PlainText=>Private && Author=="user";
         // Only fold the long instruction that was already sent. Replies,
         // unresolved deliveries and the actual consent screen stay in full.
-        public bool IsInstruction=>Private && !Withdrawn && Author=="user" &&
-            Kind is "plan" or "task" or "dispatch" or "return" && (Text.Length>140 || Text.Count(c=>c=='\n')>3);
-        public string FirstLine=>IsInstruction?Text.Split('\n',2)[0].Trim():"";
+        public bool IsInstruction=>Private && !Withdrawn && (Coordination is "check" or "organize" ||
+            Author=="user" && Kind is "plan" or "task" or "dispatch" or "return" && (Text.Length>140 || Text.Count(c=>c=='\n')>3));
+        public string FirstLine=>Coordination switch {
+            "check"=>"内部核验 · "+(Author=="user"?"请求":Text.TrimEnd().Split('\n').Last()),
+            "organize"=>"负责人统筹 · "+(Author=="user"?"请求":Text.Split('\n')[0]),
+            _=>IsInstruction?Text.Split('\n',2)[0].Trim():""};
         public string Heading=>$"#{Number}  "+(Withdrawn?"已放弃回执，不再转发":Private?
             (Kind switch {"task"=>"定向任务","plan"=>"协商分工","dispatch"=>"编号派发","return"=>"定向回传","help"=>"外部提议 · 未核实","report"=>Speaker+" · 定向答复",_=>"定向材料"}):
             Channel=="chat"?(Author=="user"?"你":Speaker)+"  ·  执行中聊天":
+            Kind=="meetingQuestion"?Speaker+"  ·  短会提问":Kind=="meetingReply"?Speaker+"  ·  短会意见":
             Author=="user" ? (Kind=="interjection"?"你  ·  插话":Kind=="decision"?"你  ·  决定":"你"):
-            Speaker+(Kind=="closing"?"  ·  收尾":RespondingTo==null || RespondingTo=="用户"?"":"  ·  回应 "+RespondingTo))+
+            Speaker+(Kind=="decisionReply"?$"  ·  回应决定 #{ReplyTo}":Kind=="closing"?"  ·  收尾":RespondingTo==null || RespondingTo=="用户"?"":"  ·  回应 "+RespondingTo))+
             (ChatDelivery==null?"":"　·　"+ChatDelivery)+
             (Private && Kind=="report" && ReplyTo!=null?"　·　对应 #"+ReplyTo:
             Private && Author=="user" && RespondingTo!=null?"　·　"+RespondingTo:
@@ -66,7 +77,8 @@ public partial class RoundView : UserControl
                          RoundWorkPanel.EditRecord[]? EditRows,RoundWorkPanel.WorkStatus[]? Board,ApprovalPanel.Card[]? Approvals,
                          QuickPlan[]? Plans=null,WakeRow[]? Wakes=null,
                          ChatQueueInfo? ChatQueue=null,DiscussionCardState? Card=null,bool AnyActive=false,WaitItem[]? Waiting=null,
-                         Directive[]? Directives=null,bool DispatchPaused=false,SideChat[]? SideChats=null);
+                         Directive[]? Directives=null,bool DispatchPaused=false,SideChat[]? SideChats=null,
+                         CooperationWindow.SummaryInfo? Cooperation=null,CooperationWindow.Outcome[]? Outcomes=null);
     private WaitItem[] waiting=[];
     private readonly Dictionary<(string Peer,string Id),Action> queuedDrafts=new();
     private readonly List<Session> chosen=new();
@@ -99,6 +111,9 @@ public partial class RoundView : UserControl
         InitializeComponent();
         InitChannels();
         InitComposer();
+        InitWritingArea();
+        BulletinHost.Content=BuildBulletin();
+        InitWorkDrafts();
         RoundLimit.ItemsSource=RoundMinuteChoices.Select(n=>n==0?"不限整轮":$"{n} 分钟").ToArray();
         RoundLimit.SelectedIndex=0;
         History.ItemsSource=new[]{"全部未读","最近 8 条未读","仅未读收尾","只发本轮","精简 · 重点原话","本次输入和引用"};
@@ -120,10 +135,11 @@ public partial class RoundView : UserControl
             ReviewPending.Visibility=Approvals.Caption==null?Visibility.Collapsed:Visibility.Visible;
         };
         Approvals.Decided+=ApprovalDecided;
-        Back.Click+=(_,_)=>{ SaveLocalState(); timer.Stop(); };
+        Back.Click+=(_,_)=>LeaveTableView();
         Body.SizeChanged+=(_,_)=>LayoutDesks();
-        TotalLimit.TextChanged+=(_,_)=>Buttons();
-        SeatLimit.TextChanged+=(_,_)=>Buttons();
+        TotalLimit.TextChanged+=(_,_)=>{defaultLimits=false; Buttons();};
+        SeatLimit.TextChanged+=(_,_)=>{defaultLimits=false; Buttons();};
+        RoundLimit.SelectionChanged+=(_,_)=>{defaultLimits=false; Buttons();};
         Buttons();
     }
     internal void Connect(CoreClient connection)
@@ -133,6 +149,9 @@ public partial class RoundView : UserControl
     }
     internal void Disconnect(string error)
     {
+        ResetWritingArea();
+        ClearBulletin();
+        FlushWorkDrafts();
         timer.Stop();
         client=null;
         AnyActive=Active=false;
@@ -188,6 +207,8 @@ public partial class RoundView : UserControl
         }
     }
     private async Task<State> Request(object cmd)=>(await client!.SendAsync(cmd)).Deserialize<State>(options)!;
+
+    internal void LeaveTableView() { SaveLocalState(); timer.Stop(); }
 
     internal Task LoadAsync(string? target=null,bool refresh=false)
     {
@@ -294,7 +315,7 @@ public partial class RoundView : UserControl
     {
         bool expand=AgendaDetails.Visibility!=Visibility.Visible;
         AgendaDetails.Visibility=Shown(expand);
-        AgendaToggle.Content=expand?"收起设置":"发言设置";
+        AgendaToggle.Content=expand?"收起高级":"高级设置";
     }
     private void ShowOrder()
     {
@@ -308,7 +329,7 @@ public partial class RoundView : UserControl
         Scroll.Visibility=Shown(!creating);
         SeatHint.Visibility=Shown(creating && chosen.Count==0);
         ArrangeSeats.Content=arranging?"完成":"调序";
-        OrderTitle.Text=(creating?"发言顺序":"本桌成员")+"　"+chosen.Count+" 席";
+        OrderTitle.Text="本桌成员　"+chosen.Count+" 席";
         ClearSeats.IsEnabled=chosen.Count>0;
         Order.ItemsSource=chosen.Select((s,i)=>new {
             s.Key,s.Detail,s.Cwd,s.Color,s.Problem,Number=(i+1).ToString("00"),
@@ -323,10 +344,17 @@ public partial class RoundView : UserControl
     {
         SaveDesk();
         RememberQuick();
+        FlushWorkDrafts();
         if(peer!=null) drafts[peer]=(quotes.ToArray(),CaptureAgenda());
     }
     private void ClearTable()
     {
+        ResetWritingArea();
+        ClearBulletin();
+        bulletinOpen=false;
+        ExecutionTools.IsExpanded=false;
+        currentPad=null;
+        WorkNotice("");
         FindText.Clear();
         FindBar.Visibility=Visibility.Collapsed;
         PinnedTopic.Visibility=Visibility.Collapsed;
@@ -336,7 +364,7 @@ public partial class RoundView : UserControl
         manualDecision=false;
         arranging=toolsOpen=false;
         AgendaDetails.Visibility=Visibility.Collapsed;
-        AgendaToggle.Content="发言设置";
+        AgendaToggle.Content="高级设置";
         peer=token=skip=autoPreviewToken=extensionPreviewToken=null;
         SetCustomCount(false);
         Active=canPause=pausing=preserveAgenda=false;
@@ -365,9 +393,9 @@ public partial class RoundView : UserControl
     }
     private void ShowSelection()
     {
-        Title.Text=chosen.Count<2?(chosen.Count==0?"邀请成员":"再选一条会话"):"首席　"+chosen[0].Title;
+        Title.Text=chosen.Count<2?(chosen.Count==0?"邀请成员":"再选一条会话"):"已选 "+chosen.Count+" 席";
         Sub.Text=chosen.Count<2?"从左边选人，在这里调整顺序。":
-            $"默认闲聊，由首席开场，自动接话最多共 {chosen.Count+1} 次。建桌后可以调整。";
+            "默认全桌参与，圆桌选择开场和接话成员。";
         Title.ToolTip=Sub.ToolTip=null;
         Empty.Visibility=Visibility.Collapsed;
         Status.Text="";
@@ -398,7 +426,7 @@ public partial class RoundView : UserControl
         Title.ToolTip=deskTitle+"　·　"+peer![^8..];
         Sub.ToolTip=string.Join("\n\n",state.Selected.Select(s=>s.Detail));
         EmptyHeading.Text="这张桌还没有议题";
-        EmptyNote.Text="在发言设置中选择固定顺序、动态顺序或自动接话";
+        EmptyNote.Text="直接写下问题，圆桌会安排谁先发言。";
         Render(state,true);
         var last=drafts.TryGetValue(peer!,out var draft)?draft.Agenda:deskPrefs.Agenda;
         if(last==null || !RestoreAgenda(last))
@@ -477,19 +505,33 @@ public partial class RoundView : UserControl
                     chosen[i]=seat with {Route=current?.Route,ScopeStamp=current?.ScopeStamp};
             }
         }
-        bool draw=reset || Active!=state.Active || pending!=state.Pending || Feed.Items.Count!=state.Posts.Length || CommandsChanged(state);
+        bool draw=reset || Active!=state.Active || pending!=state.Pending || mode!=(state.Mode??"topic") ||
+            Feed.Items.Count!=state.Posts.Length || CommandsChanged(state) ||
+            Active && !boardPosts.Select(p=>p.ShortPeer).SequenceEqual(state.Posts.Select(p=>p.ShortPeer));
+        var outcome=CurrentOutcome(state);
+        if(draw || latestOutcome?.Stamp!=outcome?.Stamp || latestOutcome?.State!=outcome?.State ||
+           latestOutcome?.Info!=outcome?.Info || latestOutcome?.Busy!=outcome?.Busy ||
+           latestOutcome?.ReadOnly!=outcome?.ReadOnly || latestOutcome?.OutsideExecution!=outcome?.OutsideExecution) {
+            draw=true;
+            latestOutcome=outcome;
+            BoardOutcome.Content=outcome;
+            BoardOutcome.Visibility=Shown(outcome!=null);
+        }
         bool completed=Active && !state.Active;
         activeDiscussionCard=state.Card;
         manualDecision=state.Card==null && state.Phase.Contains("待拍板");
         mode=state.Mode??"topic";
         pending=state.Pending;
         Active=state.Active;
+        RestoreWorkDrafts(state);
         bool queueChanged=!waiting.SequenceEqual(state.Waiting??[]) || !sideChats.SequenceEqual(state.SideChats??[]);
         RefreshChannels(state);
         if(queueChanged) SetWaiting(state.Waiting??[]);
         var next=mode=="execute"?state.Executions??[]:[];
         if(reset || queueChanged || !next.SequenceEqual(executions)) SetExecutions(next);
         RefreshQuick(state);
+        RetirePlan.Visibility=Shown(state.ReadOnly && state.Cooperation!=null);
+        RetirePlan.IsEnabled=!state.Active && !state.Pending;
         Approvals.Update(peer,readOnly || state.ReadOnly || !Active?[]:
             (state.Approvals??[]).Where(MatchesExecution).ToArray(),deskTitle);
         editRows=state.EditRows??[];
@@ -532,6 +574,7 @@ public partial class RoundView : UserControl
         UpdateBudget();
         if (draw || Active || queueChanged || edit==null)
             Status.Text=waiting.Any(w=>w.Phase==state.Phase)?"":state.Phase;
+        RefreshBulletin(state);
         if(!draw) return;
         bool following=reset || Scroll.ScrollableHeight-Scroll.VerticalOffset<40;
         Feed.ItemsSource=WithCommands(state);
@@ -611,6 +654,8 @@ public partial class RoundView : UserControl
             AutoScopeConflict?"只发本次输入和引用时，不能自动接话":"Ctrl + Enter 可先预览";
         AgainBar.Visibility=Shown(CanContinueAuto);
         AgainBar.IsEnabled=canEdit;
+        if(AgainCount.Visibility!=Visibility.Visible)
+            Again.Content=NaturalAgain?"继续讨论":"再聊 2 次";
         Tip.Visibility=Shown(AgainBar.Visibility!=Visibility.Visible);
         Preview.Visibility=Active || mode=="execute"?Visibility.Collapsed:Visibility.Visible;
         Preview.Content="预览";
@@ -621,16 +666,25 @@ public partial class RoundView : UserControl
         TopicSend.Visibility=Shown(peer!=null && mode=="topic" && !Active && !pending && !readOnly &&
             activeDiscussionCard==null && AgainBar.Visibility!=Visibility.Visible);
         TopicSend.IsEnabled=Preview.IsEnabled;
+        Announce.Visibility=Shown(peer!=null && mode!="execute" && !Active && !pending && !readOnly &&
+            activeDiscussionCard==null && !naming && (!string.IsNullOrWhiteSpace(Draft.Text) || mode=="chat" && Unsent().Length>0));
+        Announce.IsEnabled=canEdit && !dispatchPaused && (mode!="chat" || composerDraft.Editing==null);
         UpdateSendNotice();
         NavigationButtons(canEdit,naming);
         BoardButtons();
         ChannelButtons();
+        UpdateStepStrip();
+        UpdateAutoSettings();
+        LayoutWritingArea();
+        if(holdTimer.IsEnabled && heldScope!=HoldScope()) CancelHold();
     }
     private void TextChanged(object sender,TextChangedEventArgs e) { if(IsInitialized) Buttons(); }
     private void DraftKeyDown(object sender,KeyEventArgs e)
     {
+        if(e.Handled || EditorComposing(Draft,e)) return;
         if(mode=="chat" && ChatKey(e)) return;
-        if(e.Key!=Key.Enter || Keyboard.Modifiers!=ModifierKeys.Control) return;
+        if(e.Key!=Key.Enter || !(Keyboard.Modifiers==ModifierKeys.Control ||
+            mode=="topic" && Keyboard.Modifiers==ModifierKeys.None)) return;
         e.Handled=true;
         if(e.IsRepeat) return;
         if(mode=="chat" && ChatHold.IsVisible && ChatHold.IsEnabled && !Active) {
@@ -679,7 +733,7 @@ public partial class RoundView : UserControl
         var history=HistoryModes[History.SelectedIndex];
         var data=await client!.SendAsync(new {op="round.preview",peer,text=chat==null?Draft.Text:null,chat,order,
             newChatRound=chat!=null && continueId==null,
-            limit,perSeat,roundMinutes,continueId,history,quotes=quotes.ToArray(),strategy=Automatic?"auto":null,
+            limit,perSeat,roundMinutes,continueId,history,quotes=quotes.ToArray(),strategy=Automatic?"auto":null,autoLead=Automatic,
             close=!Automatic && Closing.IsChecked==true,pauseEach=PauseEach.IsChecked==true});
         return PrepareDiscussion(data,null,direct);
     }
@@ -736,8 +790,9 @@ public partial class RoundView : UserControl
     }
     private void ShowReview(string action,bool enabled,bool minutes=false,bool discussion=false)
     {
+        ClearMeetingReview();
         channelReview=null;
-        if(!discussion) autoPreviewToken=null;
+        if(!discussion) autoPreviewToken=announcementToken=null;
         ReviewFormat.Content="查看原文";
         ReviewFormat.Visibility=Discussion.Visibility=Shown(discussion);
         if(!discussion) Discussion.Clear();
@@ -763,6 +818,7 @@ public partial class RoundView : UserControl
     }
     private void CancelClicked(object sender,RoutedEventArgs e)
     {
+        ClearMeetingReview();
         Review.Visibility=Visibility.Collapsed;
         Discussion.Clear();
         bool returnToReminder=reminderReview!=null;
@@ -771,7 +827,7 @@ public partial class RoundView : UserControl
         reminderReview=null;
         inspectingExecution=false;
         workPreview=false;
-        token=skip=autoPreviewToken=extensionPreviewToken=null;
+        token=skip=autoPreviewToken=extensionPreviewToken=announcementToken=null;
         Buttons();
         if(returnToReminder && Remind.IsEnabled) Remind.Focus();
         else if(!WorkOpen) FocusComposer();
@@ -785,6 +841,11 @@ public partial class RoundView : UserControl
         if(Review.Visibility!=Visibility.Visible || Confirm.Visibility!=Visibility.Visible || readOnly) return;
         Review.Visibility=Visibility.Collapsed;
         Discussion.Clear();
+        if(externalMeeting is { } meeting) {
+            ClearMeetingReview();
+            await SubmitExternalMeeting(meeting);
+            return;
+        }
         if(channelReview is { } change) {
             channelReview=null;
             await SendChannel(change);
@@ -812,12 +873,18 @@ public partial class RoundView : UserControl
     {
         var acceptWork=workPreview;
         bool extension=!acceptWork && token!=null && token==extensionPreviewToken;
-        object command=!acceptWork && token!=null && token==autoPreviewToken?
+        bool announcing=!acceptWork && token!=null && token==announcementToken;
+        bool savedDecision=announcing && announcementSource>0;
+        object command=announcing?new {op="round.send",peer,token,acceptQueue,acceptAnnouncement=true}:
+            !acceptWork && token!=null && token==autoPreviewToken?
             new {op="round.send",peer,token,acceptQueue,acceptAuto=true,acceptExtension=extension}:
+            acceptWork && token!=null && token==meetingToken?
+            new {op="round.send",peer,token,acceptQueue,acceptWork,acceptNativeReview=nativeReviewPreview,acceptMeeting=true}:
             acceptWork && nativeReviewPreview?
             new {op="round.send",peer,token,acceptQueue,acceptWork,acceptNativeReview=true}:
             new {op="round.send",peer,token,acceptQueue,acceptWork};
-        autoPreviewToken=null;
+        autoPreviewToken=announcementToken=null;
+        ClearMeetingReview();
         workPreview=nativeReviewPreview=false;
         State state;
         try {state=await Request(command);}
@@ -826,7 +893,7 @@ public partial class RoundView : UserControl
         // A changed session can fail its last check before creating a
         // ticket. Keep the unsent form in that case, including its scope.
         var queued=state.Waiting?.FirstOrDefault(w=>!waiting.Any(old=>old.Id==w.Id));
-        bool addedInput=queued==null && (acceptWork?
+        bool addedInput=!savedDecision && queued==null && (acceptWork?
             state.Posts.Skip(Feed.Items.Count).Any(p=>p.Author=="user" && p.Private && p.QueueId==null):
             state.Posts.Length>Feed.Items.Count);
         bool keep=(acceptWork && budget?.Paused==null) ||
@@ -834,11 +901,11 @@ public partial class RoundView : UserControl
         preserveAgenda=state.Active && keep;
         if(addedInput && acceptWork) {
             if(IsQuickPreview) QuickSent(taskPreview?"task":"plan");
-            else if(taskPreview) WorkPanel.ClearTaskDraft(peer!);
+            else if(taskPreview && !cooperationTask) WorkPanel.ClearTaskDraft(peer!);
         }
         if(WorkOpen) CloseWork();
         if(queued!=null && peer!=null) {
-            if(!acceptWork && !extension) {
+            if(!acceptWork && !extension && !savedDecision) {
                 // The topic or chat bubbles still belong to the user until the
                 // matching input is actually present in this table's history.
                 if(mode=="topic" && Draft.Text.Length>0) {
@@ -852,7 +919,9 @@ public partial class RoundView : UserControl
                     if(quotes.SequenceEqual(original)) quotes.Clear();
                 };
             } else if(IsQuickPreview && !reviewingPlan) queuedDrafts[(peer,queued.Id)]=KeepQuickDraft();
-            else if(acceptWork && taskPreview) queuedDrafts[(peer,queued.Id)]=WorkPanel.KeepTaskDraft(peer);
+            else if(acceptWork && taskPreview && !cooperationTask) queuedDrafts[(peer,queued.Id)]=WorkPanel.KeepTaskDraft(peer);
+            if(acceptWork && !cooperationTask && !reviewingPlan && (IsQuickPreview || taskPreview))
+                TrackQueuedDraft(queued.Id,IsQuickPreview);
         }
         QuickResetReview();
         if(addedInput && !acceptWork) {
@@ -862,6 +931,7 @@ public partial class RoundView : UserControl
         }
         Render(state,true);
         if(!state.Active && !state.Pending && !keep) ConfigureAgenda(state.Budget?.Paused!=null,true);
+        if(acceptWork) FlushWorkDrafts();
     }
     private void SetWaiting(WaitItem[] rows)
     {
@@ -876,6 +946,7 @@ public partial class RoundView : UserControl
             if(waiting.Any(w=>w.Id==key.Id)) continue;
             if(queuedDrafts.Remove(key,out var clear) && state.Posts.Any(p=>p.Author=="user" && p.QueueId==key.Id))
                 clear();
+            ScheduleWorkDraft();
         }
     }
     private async void CancelWaiting(object sender,RoutedEventArgs e)

@@ -4,7 +4,7 @@ using System.Windows.Input;
 
 namespace YuanTable;
 
-// The execution composer owns a separate, in-memory draft per table. A
+// The execution composer owns a separate draft per table. A
 // candidate from a plan or dependency never replaces a handwritten order.
 public partial class RoundView
 {
@@ -35,6 +35,10 @@ public partial class RoundView
     private string QuickName(string key)=>chosen.FirstOrDefault(s=>s.Key==key)?.Label??"缺席成员";
     private Execution? TargetJob=>quickKeys.Length==1?executions.FirstOrDefault(x=>x.Key==quickKeys[0]):null;
     private bool Steering=>!QuickLocked && quickJob!=null;
+    // New work needs the plan's identity and revision. A linked wake and an
+    // instruction to a running task have their own addressing and checks.
+    private bool OrderNeedsPlan=>planSummary!=null && !Steering &&
+        !(adopted?.Wake!=null && planSummary is {Stage:"active",Live:false});
     private bool Planning=>quickKeys.Length!=1;
     private string quickGoal="",addressError="";
 
@@ -166,7 +170,7 @@ public partial class RoundView
     }
     private void UpdateOffers()
     {
-        var proposed=Plans().ToArray();
+        var proposed=planSummary==null?Plans().ToArray():Array.Empty<Offer>();
         var pending=quickWakes.Select(w=>new Offer("wake-"+w.Id,w.Id+" · "+w.Label,
             w.Goal+"\n"+w.Root,"核对唤醒",Wake:w)).ToArray();
         bool changed=!proposed.SequenceEqual(planOffers) || !pending.SequenceEqual(wakeOffers);
@@ -175,8 +179,10 @@ public partial class RoundView
         QuickWakes.Content="待唤醒 "+quickWakes.Length;
         QuickPlans.Visibility=Shown(planOffers.Length>0);
         QuickWakes.Visibility=Shown(wakeOffers.Length>0);
-        if(changed && QuickOffers.Visibility==Visibility.Visible)
+        if(changed && QuickOffers.Visibility==Visibility.Visible) {
             QuickOffers.ItemsSource=showingWakes?wakeOffers:planOffers;
+            if(!showingWakes && planOffers.Length==0) QuickDrawer.Visibility=Visibility.Collapsed;
+        }
     }
 
     private void ReadAddress()
@@ -210,6 +216,7 @@ public partial class RoundView
     private void QuickInputChanged(object sender,TextChangedEventArgs e)
     {
         if(!IsInitialized || quickLoading) return;
+        if(!QuickLocked && peer!=null) recoveredQuick.Remove(peer);
         ReadAddress();
         QuickButtons(!busy && client!=null);
     }
@@ -222,6 +229,7 @@ public partial class RoundView
         if(mode!="execute" || !chosen.Any(s=>s.Key==key)) return;
         if(channel!=Channel.Task) { AddressChannel(key);return; }
         if(!CanCompose) return;
+        if(OrderNeedsPlan) { Status.Text="请在「协作计划」里选人，调整在途任务请用「指令」。";return; }
         if(QuickLocked) {Status.Text="请先返回原指令，再选择其他席位。";return;}
         var keys=quickKeys.ToList();
         if(!keys.Remove(key)) keys.Add(key);
@@ -249,6 +257,10 @@ public partial class RoundView
         ExecuteBar.Visibility==Visibility.Visible && !busy && client!=null;
     private string ProblemForOrder()
     {
+        if(OrderNeedsPlan) return planSummary?.Result=="passed"?"已通过最终验收，请先结束计划。":
+            "本桌已有计划，请在「协作计划」里继续。";
+        if(!QuickLocked && peer!=null && recoveredQuick.Contains(peer))
+            return "已恢复旧文字，目标或原任务已变。请编辑指令并重新指定席位。";
         if(addressError.Length!=0) return addressError;
         if(dispatchPaused && !Steering) return "本桌派发已暂停。需要转向请切到指令。";
         if(adopted!=null && !(adopted.Wake!=null?wakeOffers:planOffers).Contains(adopted))
@@ -275,12 +287,18 @@ public partial class RoundView
         var issue=ProblemForOrder();
         var name=Planning?null:QuickName(quickKeys[0]);
         bool wake=adopted?.Wake!=null;
+        bool usePlan=OrderNeedsPlan;
         QuickPlaceholder.Visibility=Shown(QuickInput.Text.Length==0);
+        QuickPlaceholder.Text=usePlan?"已有任务要调整，可切到「指令」。":"@一席 派单项任务，或输入总目标先协商分工";
         QuickClear.Content=QuickLocked?"返回原指令":"清空";
-        QuickInput.IsReadOnly=wake || readOnly;
+        QuickClear.Visibility=Shown(!usePlan || QuickLocked);
+        QuickInput.IsReadOnly=wake || readOnly || usePlan;
+        QuickPlanLink.Visibility=Shown(usePlan);
+        QuickPlanLink.IsEnabled=usePlan && enabled && !readOnly && Review.Visibility!=Visibility.Visible;
+        QuickPreview.Visibility=Shown(!usePlan);
         QuickPreview.IsEnabled=enabled && CanCompose && issue.Length==0 && quickGoal.Length>0;
         QuickPreview.Content=Steering?"预览转向":Planning?"预览分工":wake?"预览唤醒":"预览任务";
-        QuickOptions.Visibility=Shown(!Steering);
+        QuickOptions.Visibility=Shown(!Steering && !usePlan);
         QuickSettings.IsEnabled=!readOnly;
         QuickTaskOptions.Visibility=Shown(!Planning && !Steering);
         QuickReferences.Visibility=Shown(!Steering && !wake);
@@ -293,11 +311,12 @@ public partial class RoundView
             (wake?"待唤醒　·　":QuickLocked?"分工建议　·　":"仅发给　")+name;
         QuickHint.ToolTip=QuickHint.Text;
         var policy=QuickPolicy.SelectedIndex switch { 2=>"严格协作",1=>"常规协作",_=>"协作编辑关" };
-        QuickNote.Text=issue.Length>0?"":Steering?"下个可用钩子传递，不能撤回已执行操作。":
+        QuickNote.Text=usePlan && QuickInput.Text.Length>0?"已保留原文字，未派发。":
+            issue.Length>0?"":Steering?"下个可用钩子传递，不能撤回已执行操作。":
             Planning?$"先请 {QuickName(people.First())} 拟方案，派发另行确认。":policy+"　·　"+(QuickReview.IsChecked==true?"圆桌审批开":"圆桌审批关");
         QuickNote.ToolTip=QuickNote.Text;
         if(QuickSettings.Visibility==Visibility.Visible) {
-            if(Steering) QuickDrawer.Visibility=Visibility.Collapsed;
+            if(Steering || usePlan) QuickDrawer.Visibility=Visibility.Collapsed;
             QuickHeading.Text=Planning?"附给分工提案的材料":$"{name} · 本次任务";
         }
     }
@@ -358,9 +377,10 @@ public partial class RoundView
 
     private void QuickKeyDown(object sender,KeyEventArgs e)
     {
+        if(e.Handled || EditorComposing(QuickInput,e)) return;
         if(e.Key==Key.Enter && Keyboard.Modifiers==ModifierKeys.Control) {
             e.Handled=true;
-            if(QuickPreview.IsEnabled) QuickPreviewClicked(sender,e);
+            if(!e.IsRepeat && QuickPreview.IsEnabled) QuickPreviewClicked(sender,e);
         }
     }
     private async void QuickPreviewClicked(object sender,RoutedEventArgs e)

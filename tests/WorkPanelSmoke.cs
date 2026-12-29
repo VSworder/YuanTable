@@ -97,6 +97,7 @@ internal static class WorkPanelSmoke
         Func<DependencyObject,IEnumerable<Button>> buttons,bool preview)
     {
         CheckEditing(click);
+        CheckMeeting();
         CheckApprovals(click);
         await CheckBatchesAsync(click,wait);
         await CheckDeskAsync(home,click,wait,buttons,false,preview,true);
@@ -133,6 +134,10 @@ internal static class WorkPanelSmoke
         {
             if(!ok) throw new IOException("Edit panel "+step+" "+p.Notice.Text);
         }
+        const string notice="有命令未启动。反重力准备沙箱时被拒绝访问。";
+        var report=new RoundWorkPanel.Report(5,"a","测试","只读","核对","**原文**",false,null,CommandNotice:notice);
+        p.ShowTable("probe","模拟","task",snapshot with {Reports=[report]},[member,second],[],false,callbacks,[],[]);
+        Check(p.Heading.Text.Contains("命令提示") && p.Rows.Items.Count==5,"separate native command notice");
         p.ShowTable("desk","协作","task",snapshot,[member,second],[],false,callbacks,[],[waiting]);
         p.Measure(new Size(860,560));
         p.Arrange(new Rect(0,0,860,560));
@@ -306,6 +311,85 @@ internal static class WorkPanelSmoke
         }
     }
 
+    private static void CheckMeeting()
+    {
+        static void Check(bool value,string message) {
+            if(!value) throw new IOException("Meeting "+message);
+        }
+        static void Layout(Window window) {
+            var content=(FrameworkElement)window.Content;
+            content.Measure(new Size(540,430));
+            content.Arrange(new Rect(0,0,540,430));
+            content.UpdateLayout();
+        }
+        var host=new RoundView.Session("a","test-owner","agy","原任务",@"X:\work",null,0,"甲","Antigravity App");
+        var first=new RoundView.Session("b","test-one","codex","第一条原会话",@"X:\work",null,0,"乙","Codex");
+        var last=first with {Key="c", Id="test-two", Label="丙"};
+        RoundView.Session[] seats=[host,first,last];
+        var dialog=new MeetingWindow(seats,"a",false);
+        Layout(dialog);
+        var checks=dialog.Rows.Children.OfType<CheckBox>().ToArray();
+        Check(checks.Length==2 && !checks.Any(c=>c.IsChecked==true) && !dialog.Preview.IsEnabled &&
+            dialog.Selection==null && dialog.Wake.IsChecked!=true,"default off and no self-selection");
+        foreach(var box in checks) box.IsChecked=true;
+        Check(dialog.Preview.IsEnabled && (int)dialog.Limit.SelectedItem==1,"bounded default");
+        dialog.Limit.SelectedIndex=1;
+        dialog.Wake.IsChecked=true;
+        Check(dialog.Count.Text.Contains("额外 3 次"),"callback included");
+        checks[0].IsChecked=false;
+        Check(dialog.Count.Text.Contains("额外 2 次") && dialog.Limit.Items.Count==1,"decreasing limit");
+        dialog.Close();
+        var scope=new MeetingScope(["b"],1,true);
+        var edit=new MeetingWindow(seats,"a",false,scope);
+        Check(edit.Remove.Visibility==Visibility.Visible && edit.Wake.IsChecked==true &&
+            edit.Rows.Children.OfType<CheckBox>().Single(c=>c.IsChecked==true).Tag.ToString()=="b","grant editable");
+        edit.Close();
+        var settings=new MeetingWindow(seats,"a",false,new(["b"],1,false),taskSettings:true);
+        Layout(settings);
+        Check(settings.Scope.Text.Contains("任务") && settings.Wake.Visibility==Visibility.Collapsed &&
+            settings.Preview.IsEnabled && settings.Remove.Visibility==Visibility.Visible,"persistent directed scope");
+        settings.Close();
+        var outside=new MeetingWindow(seats,"a",true);
+        Layout(outside);
+        foreach(var box in outside.Rows.Children.OfType<CheckBox>()) box.IsChecked=true;
+        Check(outside.TaskOptions.Visibility==Visibility.Collapsed && outside.Count.Text.Contains("共 3 次"),"external budget");
+        outside.Close();
+        var now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var item=new RoundHelpWindow.Entry("H-abcdef123456",now,now+60000,"未经核实","原文","pending",true);
+        var inbox=new RoundHelpWindow(new([item,item with {Meeting=false}],0),seats,"测试",false);
+        Layout(inbox);
+        Check(inbox.IsMeeting && !inbox.Preview.IsEnabled && inbox.Recipient.SelectedIndex<0,"no automatic owner");
+        inbox.Recipient.SelectedIndex=1;
+        Check(inbox.RecipientKey=="b" && inbox.Preview.IsEnabled && inbox.ProposalText=="原文","select recipient");
+        inbox.Proposals.SelectedIndex=1;
+        Check(!inbox.IsMeeting && !inbox.Preview.IsEnabled && inbox.Recipient.SelectedIndex<0,"switching clears choice");
+        inbox.Close();
+        var paused=new RoundHelpWindow(new([item],0),seats,"测试",true);
+        Check(!paused.Recipient.IsEnabled && !paused.Preview.IsEnabled && paused.Decline.IsEnabled,"paused");
+        paused.Close();
+        var normal=JsonSerializer.SerializeToElement(RoundView.WorkPreviewCommand("desk",new {kind="task"},null,null));
+        var task=JsonSerializer.SerializeToElement(RoundView.WorkPreviewCommand("desk",new {kind="task"},null,null,false,scope));
+        var inherited=JsonSerializer.SerializeToElement(RoundView.WorkPreviewCommand("desk",new {kind="task"},null,null,useSaved:true));
+        Check(inherited.GetProperty("useSaved").GetBoolean() && !inherited.TryGetProperty("meeting",out _) &&
+            !normal.TryGetProperty("useSaved",out _),"saved scope may be excluded for one task");
+        Check(!normal.TryGetProperty("meeting",out _) && task.GetProperty("meeting").GetProperty("wake").GetBoolean() &&
+            !task.GetProperty("work").TryGetProperty("meeting",out _),"no latent permissions");
+        object Target(RoundView.Session seat,int number,string route)=>new {key=seat.Key,number,route,label=seat.Label,id=seat.Id,cwd=seat.Cwd};
+        var b=Target(first,2,"queue");
+        var a=Target(host,1,"sidecar");
+        JsonElement Data(object[] targets,int extra=2)=>JsonSerializer.SerializeToElement(new {owner="a",limit=1,wake=true,extra,targets});
+        var preview=RoundView.DescribeMeeting(Data([b]),seats,"a",scope,false);
+        var prompt=RoundView.DescribeMeeting(Data([b,a]),seats,"a",scope,true);
+        Check(preview.Queue && preview.Calls==2 && preview.Text.Contains(first.Id) &&
+            prompt.Queue && prompt.Text.Contains(host.Id) && prompt.Text.Contains("回传 1 次"),"scope and routes");
+        foreach(var invalid in new[]{Data([a,b]),Data([b]),Data([b,a],1),Data([Target(last,2,"exec"),a]),
+            Data([Target(first,2,"sidecar"),a]),Data([b,Target(host with {Cwd="changed"},1,"sidecar")])}) {
+            try {RoundView.DescribeMeeting(invalid,seats,"a",scope,true);}
+            catch(InvalidOperationException) {continue;}
+            throw new IOException("Mismatched meeting accepted");
+        }
+    }
+
     private static void CheckApprovals(Action<Button> click)
     {
         static void Check(bool condition,string step)
@@ -346,6 +430,19 @@ internal static class WorkPanelSmoke
         p.Update("desk",[a,b,elevated with {Escalated=false}]);
         Check(!p.Allow.IsEnabled && p.Queue.SelectedIndex==-1 && p.EscalationNotice.Visibility==Visibility.Collapsed,
             "permission change expires selection");
+        var outside=b with {Id="agy-outside",Escalated=true};
+        var locateOutside=outside with {Id="agy-locate",NativeOnly=true,CanLocate=true,Tool="native_tool",
+            Command="反重力窗口已最小化，或审批控件未完整显示。"};
+        p.Update("desk",[outside,locateOutside,a]);
+        p.Queue.SelectedIndex=0;
+        Check(p.Allow.IsEnabled && p.Deny.IsEnabled && p.EscalationNotice.Visibility==Visibility.Visible &&
+            p.EscalationNotice.Text.Contains("沙箱外执行") && p.EscalationNotice.Text.Contains("仅本次"),
+            "desktop outside-sandbox decision scope");
+        p.Queue.SelectedIndex=1;
+        Check(p.Locate.IsEnabled && !p.Allow.IsEnabled && !p.Deny.IsEnabled &&
+            p.EscalationNotice.Visibility==Visibility.Visible && p.EscalationNotice.Text.Contains("原窗口") &&
+            p.Command.Text.Contains("最小化"),"desktop location reason and outside-sandbox scope");
+        p.Update("desk",[a,b]);
         p.Queue.SelectedIndex=0;
         p.Update("desk",[b,a]);
         Check(p.Command.Text==a.Command && p.Queue.SelectedIndex==1,"unrelated refresh preserves selection");
@@ -432,6 +529,7 @@ internal static class WorkPanelSmoke
         const string patch="目标　main\n@@ -1 +1 @@\n-before\n+after";
         string? stage=null;
         string result="confirm";
+        bool? deleteReview=null;
         var repo=@"X:\示例 目录\"+new string('甲',124);
         var data=new { id,root=repo,state="active",@base=new string('a',40),baseBranch="refs/heads/main",
             taskBranch="refs/heads/codex/task",reviewBranch="refs/heads/codex/review",
@@ -455,6 +553,9 @@ internal static class WorkPanelSmoke
                     if(action=="finish" && Read("message")=="未交接") throw new IOException("仍有文件未交接");
                     if(action=="merge") return JsonSerializer.SerializeToElement(new {
                         action,stage,token=stage=="trial"?"trial":"fast-forward",details=stage=="trial"?"试合范围":patch
+                    });
+                    if(action=="cleanup") return JsonSerializer.SerializeToElement(new {
+                        action,token="proof-cleanup",deleteReview,details="清理范围"
                     });
                     return JsonSerializer.SerializeToElement(new {action,token="proof-"+action,details=
                         repo+"\n"+string.Join("\n",Enumerable.Repeat("提交与文件",40))});
@@ -546,7 +647,10 @@ internal static class WorkPanelSmoke
                 "review without merging");
             click(d.Back);
             click(d.Cleanup);
-            Check(d.Apply.Content.ToString()=="确认删除任务分支","cleanup after external merge");
+            Check(d.Apply.Visibility==Visibility.Collapsed && d.Notice.Text.Contains("无法核实"),"missing cleanup scope");
+            deleteReview=true;
+            click(d.Cleanup);
+            Check(d.Apply.Content.ToString()=="确认删除任务和候选分支","cleanup after external merge");
             click(d.Back);
             click(d.Preview);
             Check(d.Apply.Content.ToString()=="确认合并" && !d.Apply.IsDefault && d.Details.Text.Contains("+after") &&
@@ -556,14 +660,14 @@ internal static class WorkPanelSmoke
             Check(calls.Count(x=>x.GetProperty("op").GetString()=="round.batchApply")==2,"cancelled merge");
             click(d.Preview);
             click(d.Apply);
-            Check(d.Heading.Text.Contains("已合并") && d.Preview.Content.ToString()=="预览清理任务分支" &&
+            Check(d.Heading.Text.Contains("已合并") && d.Preview.Content.ToString()=="预览清理临时分支" &&
                 d.Cleanup.Visibility==Visibility.Collapsed && d.Archive.Visibility==Visibility.Visible,
                 "merged without cleanup");
             click(d.Archive);
             Check(d.Apply.Content.ToString()=="确认仅结束跟踪","archive after merge");
             click(d.Back);
             click(d.Preview);
-            Check(d.Apply.Content.ToString()=="确认删除任务分支","deletion needs new consent");
+            Check(d.Apply.Content.ToString()=="确认删除任务和候选分支","deletion needs new consent");
             click(d.Apply);
             Check(d.Preview.Visibility==Visibility.Collapsed && d.Heading.Text.Contains("已清理") &&
                 calls.Count(x=>x.GetProperty("op").GetString()=="round.batchApply")==4,"terminal state");
@@ -593,6 +697,10 @@ internal static class WorkPanelSmoke
             click(d.Apply);
             Check(d.Heading.Text.Contains("已合并") && calls[^2].GetProperty("token").GetString()=="trial-result",
                 "separate merge consent");
+            deleteReview=false;
+            click(d.Preview);
+            Check(d.Apply.Content.ToString()=="确认仅删除任务分支","trial merge retains original candidate");
+            click(d.Back);
             data=data with {state="active",instruction=""};
             click(d.Refresh);
             click(d.Archive);
@@ -695,6 +803,7 @@ internal static class WorkPanelSmoke
                 Check(round.Review.Visibility==Visibility.Visible && round.ReviewTitle.Text.Contains("Codex 2") && !round.Active,
                     "workbench second receipt opens a review only");
                 click(buttons(round.Review).First(b=>b.Content?.ToString()=="返回"));
+                round.ExecutionTools.IsExpanded=true;
                 Layout();
                 var inspect=VisibleActions(round.ExecutionSeats,"查看投递");
                 Check(inspect.Length==2 && inspect[0].Tag is string && !Equals(inspect[0].Tag,inspect[1].Tag) &&
@@ -792,9 +901,10 @@ internal static class WorkPanelSmoke
                     "preview additional dispatch without a model call");
                 return;
             }
-            await round.CheckNavigationAsync();
+            await round.CheckNavigationAsync(Layout);
             Layout();
-            Check(round.Sequence.Text=="1 2 1" && round.Closing.IsChecked==true &&
+            Check(round.AutoOrder.IsChecked==true && round.Sequence.Text=="1 2" && round.Closing.IsChecked!=true &&
+                round.TotalLimit.Text=="30" && round.RoundLimit.SelectedIndex==2 &&
                 VisibleActions(round.Order,"跳过").Length==2 && VisibleActions(round.Order,"点名").Length==2 &&
                 VisibleActions(round.Feed,"引用").Length==2,"public discussion controls");
             if(preview) DesktopSmoke.Capture(win,"topic.png",900,620);
@@ -804,11 +914,19 @@ internal static class WorkPanelSmoke
             await Press(round.ExecuteMode);
             Layout();
             Check(win.Title=="协作测试 · 执行 · YuanTable","execution title");
-            round.CheckChannels();
+            await round.CheckWorkDraftsAsync();
+            await round.CheckChannelsAsync();
             await round.CheckBoardAsync(Layout,preview?win:null);
             Layout();
             var shortcuts=VisibleActions(round.Order,"@ 选席");
             if(preview) DesktopSmoke.Capture(win,"execute.png",900,620);
+            var bottom=round.QuickPreview.TranslatePoint(new Point(0,round.QuickPreview.ActualHeight),round.ComposerScroll).Y;
+            Check(bottom<=round.ComposerScroll.ActualHeight+1 && bottom>0,
+                $"Dispatch preview below the fold: {bottom} vs {round.ComposerScroll.ActualHeight}");
+            Check(!round.ExecutionTools.IsExpanded && !Shown(round.Batches) && Shown(round.StepAction),
+                "Clean execution desk should start with a plan action and collapsed tools");
+            round.ExecutionTools.IsExpanded=true;
+            Layout();
             Check(Shown(round.Batches) && round.Batches.IsEnabled && round.Batches.ActualWidth>50,"Git batches in execution mode");
             Check(Shown(round.Requests) && !Shown(round.DiscussionRequests) && round.Agenda.Visibility==Visibility.Collapsed,
                 "one request entry, no discussion settings during execution");
@@ -836,9 +954,14 @@ internal static class WorkPanelSmoke
             await Press(round.TopicMode);
             Layout();
             Check(win.Title=="协作测试 · 议题 · YuanTable","topic title");
-            Check(round.Sequence.Text=="1 2 1" && round.Closing.IsChecked==true &&
+            Check(round.AutoOrder.IsChecked==true && round.Sequence.Text=="1 2" && round.Closing.IsChecked!=true &&
                 round.QuickDrawer.Visibility==Visibility.Collapsed && VisibleActions(round.Order,"@ 选席").Length==0,
-                "chat via execution restores default topic closing");
+                $"chat via execution restores automatic discussion (auto={round.AutoOrder.IsChecked}, order={round.Sequence.Text}, "+
+                $"close={round.Closing.IsChecked}, drawer={round.QuickDrawer.Visibility}, shortcuts={VisibleActions(round.Order,"@ 选席").Length})");
+            click(round.AgendaToggle);
+            round.FixedOrder.IsChecked=true;
+            click(round.ResetOrder);
+            Check(round.Sequence.Text=="1 2 1" && round.Closing.IsChecked==true,"fixed mode supports manual closing");
             click(VisibleActions(round.Order,"跳过")[1]);
             Check(round.Sequence.Text=="1" && round.Closing.IsChecked!=true,"skip must not turn a lone proposal into a closing");
             round.PauseEach.IsChecked=true;
@@ -891,6 +1014,20 @@ internal static class WorkPanelSmoke
             Layout();
             click(buttons(panel.Rows).Last(b=>b.Content?.ToString()=="回到原话"));
             Check(panel.Visibility==Visibility.Collapsed,"jump to source");
+            Layout();
+            Check(round.BulletinHost.Content is RoundBulletinPanel side &&
+                side.Decisions.Items.Count==1 && side.Decisions.Items[0] is RoundBulletinPanel.Entry {Detail:"两条原话的决定"},
+                "only a confirmed public decision appears on the bulletin");
+            var savedDecision=VisibleActions(round.Feed,"传达决定…").Single();
+            var draft=round.Draft.Text;
+            await Press(savedDecision);
+            Check(round.Review.Visibility==Visibility.Visible && round.ReviewTitle.Text.Contains("1 席各回应一次") &&
+                round.Details.Text.Contains("两条原话的决定") && round.Details.Text.Contains("Codex 2") &&
+                !round.Details.Text.Contains("只向第二席提问") && !round.Details.Text.Contains("公开建议") &&
+                !round.Details.Text.Contains("私有回报") && !round.Active,"saved decision shares no draft or surrounding messages");
+            click(buttons(round.Review).First(b=>b.Content?.ToString()=="返回"));
+            Check(round.Draft.Text==draft,"decision preview lost a separate topic draft");
+            CheckAgenda("1","decision preview changed the selected speaker");
             await Press(round.Minutes);
             Check(round.MinuteSources.Items.Count==3 && round.Details.Text.Contains("两条原话的决定") &&
                 !round.Details.Text.Contains("私有回报"),"minutes use public sources");
@@ -996,7 +1133,18 @@ internal static class WorkPanelSmoke
             click(buttons(round.Review).First(b=>b.Content?.ToString()=="返回"));
             click(round.QuickClear);
             Check(round.QuickInput.Text=="整理交接流程","keep prior hand-written order");
+            click(round.QuickPlans);
+            Layout();
+            Check(Shown(round.QuickPlans) && round.QuickDrawer.Visibility==Visibility.Visible,
+                "proposal drawer visible before the plan ends");
+            await round.SimulateOffersAsync(clearPlans:true);
+            Layout();
+            Check(!Shown(round.QuickPlans) && round.QuickDrawer.Visibility==Visibility.Collapsed &&
+                round.QuickOffers.Items.Count==0 && Shown(round.QuickWakes) && round.QuickInput.Text=="整理交接流程",
+                "closed plan clears only the proposal drawer, not pending wakes or typed orders");
             await round.SimulateOffersAsync();
+            Check(Shown(round.QuickPlans) && round.QuickDrawer.Visibility==Visibility.Collapsed,
+                "new proposal restores its button without opening the drawer");
             click(round.QuickWakes);
             Layout();
             click(VisibleActions(round.QuickOffers,"核对唤醒").Single());
@@ -1044,6 +1192,24 @@ public partial class RoundView
         if(firstGroup.Key!="等我处理" || firstGroup.Single().Peer!=background.Peer ||
            firstGroup.Single().Issue.Number!=1 || firstGroup.Single().Title!=background.Title)
             throw new IOException("Background approval not attached to its own desk");
+        var hidden=background with {Background=true,Title="短会",Status="讨论中",Issues=[]};
+        var manual=desk with {Title=hidden.Title,Issues=[]};
+        var rows=new[]{hidden,manual}.Select(t=>new {
+            t.Peer,t.Title,t.Count,t.Updated,t.Snippet,t.Status,t.Issues,t.PostCount,t.Mode,t.Background
+        });
+        var overview=RecentTable.Read(JsonSerializer.SerializeToElement(rows,new JsonSerializerOptions {
+            PropertyNamingPolicy=JsonNamingPolicy.CamelCase
+        }),client.DataDirectory);
+        if(RecentTable.Messages(overview).Single().Peer!=manual.Peer || !overview.Single(t=>t.Background).Running)
+            throw new IOException("Internal consultations must stay out of messages without dropping the close guard");
+        inbox.UpdateTables(overview);
+        if(inbox.Items.Items.Count!=0) throw new IOException("An active private meeting appeared in the workbench");
+        var pendingMeeting=hidden with {Status="待核对",Issues=[new("receipt","发言回执待核对")]};
+        inbox.UpdateTables([manual,pendingMeeting]);
+        var receiptGroup=(IGrouping<string,DeskInbox.Target>)inbox.Items.Items[0];
+        if(receiptGroup.Key!="需要核对" || receiptGroup.Single().Peer!=hidden.Peer ||
+           RecentTable.Messages([manual,pendingMeeting]).Single().Peer!=manual.Peer)
+            throw new IOException("Only the workbench should locate the background receipt");
         inbox.UpdateTables(summaries);
         var latest=desk.Issues.Last();
         if(latest.Kind!="execution" || latest.Number!=executions.Last().InputNumber)
@@ -1051,11 +1217,15 @@ public partial class RoundView
         await LocateAsync(desk.Peer,latest);
         inbox.Close();
     }
-    internal async Task CheckNavigationAsync()
+    internal async Task CheckNavigationAsync(Action layout)
     {
         var data=await client!.SendAsync(new {op="round.members.list",peer});
         var catalog=data.Deserialize<MemberWindow.Catalog>(options)!;
         var member=new MemberWindow(client,peer,deskTitle,items,chosen,localLabels,catalog,chosen[0].Key,HasMemberDraft);
+        if(member.DirectPanel.IsExpanded || !member.ConsultCommand.IsReadOnly ||
+            !member.ConsultCommand.Text.EndsWith("--consult list") || !member.DirectHint.Text.Contains("身份牌") && !member.DirectHint.Text.Contains("正式联系人"))
+            throw new IOException("Missing contact-only short message help");
+        member.DirectPanel.IsExpanded=true;
         var panel=(FrameworkElement)member.Content;
         panel.Measure(new Size(880,640));
         panel.Arrange(new Rect(0,0,880,640));
@@ -1083,13 +1253,46 @@ public partial class RoundView
         Draft.Clear();
         ClearQuoteClicked(this,new RoutedEventArgs());
         var state=await Request(new {op="round.status"});
+        if(bulletin==null || bulletin.Members.Items.Count!=chosen.Count || bulletin.Decisions.Items.Count!=0)
+            throw new IOException("Desk bulletin did not reflect the live roster");
+        var publicRow=Feed.Items.Cast<Post>().First(p=>p.Number==2);
+        var privateRow=Feed.Items.Cast<Post>().First(p=>p.Private);
+        BookmarkClicked(new Button {DataContext=privateRow},new RoutedEventArgs());
+        BookmarkClicked(new Button {DataContext=publicRow},new RoutedEventArgs());
+        if(bulletin.Bookmarks.Items.Count!=1 || bulletin.Bookmarks.Items[0] is not RoundBulletinPanel.Entry mark ||
+            mark.Number!=2 || quotes.Count!=0 || Draft.Text!="" || Review.Visibility==Visibility.Visible)
+            throw new IOException("Only a public message can be bookmarked, without adding it to the next send");
+        UseBulletinRow(mark with { Table="other" },true);
+        if(bulletin.Bookmarks.Items.Count!=1) throw new IOException("A stale action changed another desk's bookmarks");
+        QuoteFromBulletin(null);
+        QuoteFromBulletin(null);
+        if(!quotes.SequenceEqual([2]) || Active || Draft.Text!="")
+            throw new IOException("Quoting bookmarks must be explicit and idempotent");
+        ClearQuoteClicked(this,new RoutedEventArgs());
+        UseBulletinRow(mark,true);
+        if(bulletin.Bookmarks.Items.Count!=0) throw new IOException("Bookmark removal failed");
         CheckQueuedTurns(state);
         Render(state with { Card=new("offline","decision",2,[new("哪种？",false,[new("甲",true),new("乙",false)])],null) },true);
         Buttons();
+        layout();
         if(DiscussionCard.Visibility!=Visibility.Visible || !DiscussionCard.IsEnabled || TopicMode.IsEnabled || Preview.IsEnabled)
             throw new IOException("Card must pause the table pending an explicit answer");
+        if(activeCardHost?.Content is not Expander {IsExpanded:true,Content:StackPanel card}) {
+            var row=Feed.ItemContainerGenerator.ContainerFromIndex(1) as ContentPresenter;
+            throw new IOException($"The decision form was not mounted on the public question. "+
+                $"Row {row?.GetType().Name}, template {row?.ContentTemplate==Feed.ItemTemplate}, "+
+                $"container {Feed.ItemContainerGenerator.Status}, form {activeCardHost?.Content?.GetType().Name}.");
+        }
+        var answers=(StackPanel)card.Children[0];
+        if(answers.Children.OfType<RadioButton>().Count()!=2 ||
+           answers.Children.OfType<RadioButton>().Any(b=>b.IsChecked==true))
+            throw new IOException("An unconfirmed recommendation must not be preselected");
+        answers.Children.OfType<TextBox>().Single().Text="尚未提交";
         Render(state,true);
         Buttons();
+        layout();
+        if(activeCardHost!=null || bulletin.Decisions.Items.Count!=0 || Active)
+            throw new IOException("Dismissing an old question must not publish a decision");
     }
     private void CheckQueuedTurns(State state)
     {
@@ -1104,6 +1307,8 @@ public partial class RoundView
         if(!Active || !AnyActive || !DeskList.IsEnabled || !Back.IsEnabled || QueueStrip.Visibility!=Visibility.Visible ||
            QueueList.Items.Count!=1 || Stop.Visibility==Visibility.Visible || !Draft.IsReadOnly || !Draft.Text.Contains("保留"))
             throw new IOException("Queued topic did not retain a guarded draft or allow navigation");
+        if(bulletin?.Members.Items[0] is not RoundBulletinPanel.Entry {Detail:"排队第 2 位"})
+            throw new IOException("Bulletin failed to show a real queue position");
         Render(state with { Peer="some-other-desk",Posts=[..state.Posts,input] },true);
         if(waiting.Length!=1 || !Draft.Text.Contains("保留"))
             throw new IOException("A background desk altered the foreground draft");
@@ -1141,11 +1346,12 @@ public partial class RoundView
         Render(state,true);
         Buttons();
     }
-    internal async Task SimulateOffersAsync(bool available=true)
+    internal async Task SimulateOffersAsync(bool available=true,bool clearPlans=false)
     {
         var state=await Request(new {op="round.status"});
         var a=chosen[0].Key;
         Render(state with {
+            Plans=clearPlans?[]:state.Plans,
             Wakes=available?[new("wake-1",a,chosen[0].Label!,"交付已到","只读","核对",@"X:\test","strict")]:[]
         },true);
         Buttons();
@@ -1171,7 +1377,9 @@ public partial class RoundView
         var count=state.Posts.Length;
         var target=new DirectiveTarget(chosen[1].Key,chosen[1].Label!,"offline",task.Number,"待送达","等待工具事件");
         var card=new Directive("example","只核对版本",count,task.Time,[target]);
-        var annotated=state with {Directives=[card]};
+        const string warning="有命令未启动。反重力准备沙箱时被拒绝访问。";
+        var annotated=state with {Directives=[card],Posts=state.Posts.Select(p=>
+            p.ReplyTo==task.Number && p.Private?p with {CommandNotice=warning}:p).ToArray()};
         Render(annotated,true);
         Buttons();
         ActivateQuickOrders();
@@ -1183,6 +1391,11 @@ public partial class RoundView
             throw new IOException("Execution must open with conversation in the middle and a visible task rail");
         TaskList.SelectedIndex=0;
         layout();
+        if(taskRows.Single().Status!="已回复 · 命令提示" || !taskRows.Single().Attention ||
+           !TaskDetailRows.Items.Cast<Fact>().Any(f=>f.Label=="命令提示" && f.Text==warning) ||
+           Feed.Items.Cast<Post>().Count(p=>p.CommandNoticeVisibility==Visibility.Visible && p.CommandNotice==warning &&
+               p.Text=="**私有回报** 🎉")!=1)
+            throw new IOException("A launch notice must stay with the original private reply");
         if(preview!=null) {
             DesktopSmoke.Capture(preview,"board-compact.png",900,620);
             DesktopSmoke.Capture(preview,"board-wide.png",1300,820);

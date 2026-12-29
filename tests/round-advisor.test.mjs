@@ -35,6 +35,52 @@ test('仅信任成员的末尾标记，引用须落在此前已见的公开编�
   assert.equal(post(7,'【留题】'+'a'.repeat(500)+' | test').invalid,1);
 });
 
+test('可读落款与原标记产生相同的调度输入，正文留存、引用、留题和接话方式不变',()=>{
+  const paired=[
+    ['提案','结束提醒','待讨论'],['质疑 #2','结束提醒','待讨论'],['修正 #3','结束提醒','已解决'],
+    ['支持 #4','结束提醒','已解决'],['补充','声音、离座','缺实证'],['依赖 #5','离座','待讨论'],
+    ['合成 #2,#4','静默','待拍板']
+  ];
+  const turns=modern=>paired.map(([what,topic,state],i)=>[i%2,
+    '正文 '+i+'。\n'+(modern?'**'+what+' · '+topic+state+'**':'【议】'+what+' | '+topic+' | '+state)+
+    (i===0?(modern?'  \r\n\r\n**留待讨论**　离座 · 怎么提醒？':'\n【留题】离座 | 怎么提醒？'):'')]);
+  const modern=discussion(turns(true)),old=discussion(turns(false));
+  const signals=v=>v.events.map(({text,...e})=>e);
+  assert.deepEqual(signals(modern),signals(old));
+  assert.equal(modern.events[1].reservation,'离座');
+  assert.equal(modern.events[1].text,turns(true)[0][1]);
+  for(let n=1;n<=paired.length;n++) {
+    const pick=v=>adviseNatural({...v,events:v.events.slice(0,n+1)});
+    assert.deepEqual(pick(modern),pick(old));
+  }
+  assert.match(adviseNatural(discussion(turns(true).slice(0,4))).stop,/已解决/);
+});
+
+test('简写留题只继承唯一关键词，明示的不同关键词优先',()=>{
+  const last=text=>discussion([[0,'我再想想。\n'+text]]).events.at(-1);
+  const short='**留待讨论**　用户离开座位时如何提醒？';
+  assert.equal(last('**补充 · 结束提醒待讨论**\n'+short).reservation,'结束提醒');
+  assert.equal(last('**补充 · 结束提醒、声音待讨论**\n'+short).reservation,null);
+  assert.equal(last(short).reservation,null);
+  assert.equal(last('**补充 · 提醒待讨论**\n**留待讨论** 离座 · 如何检测？').reservation,'离座');
+});
+
+test('空口声称解决、转述、代码示例、用户落款和未收到的引用不能替成员表态',()=>{
+  const line='**支持 #1 · 提醒已解决**';
+  const read=publicEvents(),seen=new Set([1]);
+  assert.equal(read({id:1,author:'user',text:line}).action,null);
+  const event=(text,readSet=seen)=>read({id:2,author:'A',text},{seen:readSet});
+  for(const text of ['问题已解决','支持 #1 · 提醒已解决','> '+line,'    '+line,'正文\n'+line+'\n补充说明',
+    '~~~md\n'+line,'```\n'+line+'\n```','**我支持 · 提醒已解决**','**支持 #1 · 提醒已解决** 仅举例']) {
+    assert.equal(event(text).action,null,text);
+  }
+  assert.equal(event(line,new Set()).invalid,1);
+  assert.equal(event(line+'\n【议】支持 #1 | 提醒 | 已解决').invalid,1);
+  assert.equal(event('**支持 #1 · 提醒已解决**').hasBody,false);
+  assert.equal(event('**质疑 #3 · 提醒待讨论**').invalid,1);
+  assert.equal(event('**合成 #1 · 提醒待拍板**').invalid,1);
+});
+
 test('停止、预算、可用性和用户选择优先于建议，不自行改派',()=>{
   const v=discussion([[0,'【建议下一席】2']]);
   assert.equal(advise(v).seat,'s1');

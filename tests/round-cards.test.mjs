@@ -9,11 +9,11 @@ import { Rounds } from '../src/core/rounds.mjs';
 import { parseQuestions } from '../src/core/round-cards.mjs';
 import { identity } from '../src/core/session-wire.mjs';
 
-function fixture(t) {
+function fixture(t,harnesses=['codex','agy']) {
   const root=path.resolve('artifacts/tests');
   fs.mkdirSync(root,{recursive:true});
   const dir=fs.mkdtempSync(path.join(root,'cards-'));
-  const items=['codex','agy'].map(harness=>({id:randomUUID(),cwd:dir,harness,source:harness,title:harness}));
+  const items=harnesses.map(harness=>({id:randomUUID(),cwd:dir,harness,source:harness,title:harness}));
   const wire={connected:true,calls:[],seq:1,blocked:()=>false,close(){},
     list:()=>({items,errors:[]}),pin:()=>({seq:wire.seq}),recover:async(job,signal,deliver)=>deliver('【询问】核对后怎么办？'),
     send:(job,signal,progress,deliver)=>new Promise((resolve,reject)=>{
@@ -36,7 +36,148 @@ function fixture(t) {
   return {cmd,send,wire,calls:wire.calls,finish,restart,submit,keys:items.map(identity)};
 }
 
+const announce=(order,extra={})=>({strategy:'fixed',announce:0,order,limit:10,perSeat:2,...extra});
+const confirmAnnouncement=preview=>({token:preview.token,acceptAnnouncement:true});
+
+test('四席传达决定各自独立回应，连续已解决、异议和成员卡片不截断，收齐即停',async t=>{
+  const {cmd,calls,keys,finish,restart}=fixture(t,['agy','codex','agy','codex']);
+  cmd('mode',{mode:'chat'});
+  const chat=[{id:'a'.repeat(32),text:'名称采用两个字'},{id:'b'.repeat(32),text:'本轮定案'}];
+  const args=announce(keys,{chat});
+  const plan=cmd('preview',args);
+  assert.deepEqual(plan.announcement,{source:0,number:1});
+  assert.equal(plan.calls,4);
+  assert.deepEqual(plan.order,keys);
+  assert.equal(cmd('work').decisions.length,0);
+  assert.throws(()=>cmd('send',{token:plan.token,acceptAuto:true}),/明确确认.*传达/);
+  assert.equal(calls.length,0);
+  cmd('send',confirmAnnouncement(cmd('preview',args)));
+  const replies=['同意甲。\n【议】支持 #1 | 名称 | 已解决','同意乙。\n【议】支持 #1 | 名称 | 已解决',
+    '有异议，可能重名。\n【询问】能否重新选择？ | 甲 | 乙','同意丁。'];
+  for(const [i,reply] of replies.entries()){
+    assert.equal(calls.length,i+1);
+    const job=calls[i];
+    assert.equal(identity(job.item),keys[i]);
+    assert.deepEqual(job.included,[1]);
+    assert.match(job.prompt,/独立核对用户决定 #1.*异议/);
+    assert.match(job.prompt,/名称采用两个字\n　本轮定案/);
+    assert.doesNotMatch(job.prompt,/同意甲|同意乙|可能重名|【决策】|【议】/);
+    assert.equal(cmd('status').chatQueue,undefined);
+    const state=await finish(reply);
+    assert.equal(state.card,undefined);
+    assert.equal(state.active,i<3);
+    assert.equal(state.posts[0].chatDelivery,(i+1)+' 席已回应');
+  }
+  assert.equal(calls.length,4);
+  restart();
+  const done=cmd('status');
+  assert.match(done.phase,/4\/4 席已回应/);
+  assert.equal(done.budget.used,4);
+  assert.equal(done.budget.limit,10);
+  assert.equal(done.budget.again,undefined);
+  assert.equal(cmd('work').decisions.length,1);
+  assert.deepEqual(done.posts.slice(1).map(p=>p.text),replies);
+  assert(done.posts.slice(1).every(p=>p.kind==='decisionReply' && p.replyTo===1));
+  assert.throws(()=>cmd('preview',announce(keys,{announce:1,continueId:done.budget.id})),/回应过/);
+  assert.throws(()=>cmd('preview',args),/已有投递记录/);
+});
+
+test('决定卡按原预算传达已保存决定，既不扩大共享也不重复写入决定板',async t=>{
+  const {cmd,calls,keys,finish,send,submit}=fixture(t);
+  send({limit:6,perSeat:3,strategy:'auto'});
+  const asked=await finish('前情内容\n【决策】上线时间 | 明天 | 下个月');
+  assert.deepEqual(asked.card.recipients,keys);
+  const recorded=submit(asked.card.id,[{picks:[0]}]);
+  assert.equal(calls.length,1);
+  const args=announce(keys,{announce:3,continueId:recorded.budget.id});
+  const preview=cmd('preview',args);
+  for(const target of preview.targets) {
+    assert.deepEqual(target.materials.map(m=>m.number),[3]);
+    assert.equal(target.materials[0].正文,recorded.posts[2].text);
+  }
+  cmd('send',confirmAnnouncement(preview));
+  await finish('只在首席发言可见的意见');
+  assert.doesNotMatch(calls.at(-1).prompt,/下个月|前情内容|只在首席发言可见/);
+  assert.match(calls.at(-1).prompt,/决定 · 明天/);
+  const end=await finish('明白');
+  assert.equal(end.posts.length,5);
+  assert.equal(cmd('work').decisions.length,1);
+  assert.equal(end.budget.used,3);
+  assert.equal(end.budget.limit,6);
+  assert.equal(end.budget.paused,undefined);
+  assert.equal(end.active,false);
+});
+
+test('指定名单传达只带勾选引用，暂停后显式补发未回应席，普通讨论仍保留未读增量',async t=>{
+  const {cmd,calls,keys:[a,b,c],finish,send,restart}=fixture(t,['codex','agy','codex']);
+  send({order:[a],text:'不附带的旧议题'});
+  await finish('指定引用');
+  const args=announce([b,c],{text:'决定正文',quotes:[2]});
+  const preview=cmd('preview',args);
+  assert.deepEqual(preview.targets.map(p=>p.materials.map(m=>m.number)),[[2,3],[2,3]]);
+  cmd('send',confirmAnnouncement(preview));
+  cmd('pause');
+  const paused=await finish('第一份意见');
+  assert.equal(paused.active,false);
+  assert.match(paused.phase,/暂停.*1\/2/);
+  assert.equal(paused.posts[2].chatDelivery,'1 席已回应');
+  assert.equal(calls.length,2);
+  restart();
+  const remaining=announce([c],{announce:3,continueId:paused.budget.id});
+  assert.throws(()=>cmd('preview',{...remaining,order:[b,c]}),/回应过/);
+  cmd('send',confirmAnnouncement(cmd('preview',remaining)));
+  assert.equal(identity(calls[2].item),c);
+  assert.deepEqual(calls[2].included,[3]);
+  await finish('第二份意见');
+  assert.equal(cmd('work').decisions.length,1);
+  const follow=cmd('preview',{text:'后续讨论',history:'all',order:[c]}).targets[0].materials;
+  assert.deepEqual(follow.map(p=>p.number),[1,2,4,6]);
+});
+
+test('传达必须明确名单、逐席额度和决定来源，预算不足、来源或席位变化时零投递',async t=>{
+  const {cmd,calls,keys,wire,send,finish}=fixture(t);
+  const args=announce(keys,{text:'选择甲'});
+  for(const edit of [{order:[]},{order:[keys[0],keys[0]]},{strategy:'auto'},{extend:2},{work:{}},
+    {limit:1},{announce:1},{pauseEach:true},{close:true},{announce:true},{text:''},{quotes:[1]}])
+    assert.throws(()=>cmd('preview',{...args,...edit}));
+  const review=cmd('preview',args);
+  wire.seq++;
+  assert.throws(()=>cmd('send',confirmAnnouncement(review)),/有新活动/);
+  assert.equal(calls.length,0);
+  send({order:[keys[0]],perSeat:1,limit:2});
+  const after=await finish('成员回复');
+  assert.throws(()=>cmd('preview',{...args,continueId:after.budget.id}),/超出总次数/);
+  assert.throws(()=>cmd('preview',{...args,order:[keys[0]],continueId:after.budget.id}),/超出单席上限/);
+  for(const n of [1,2]) assert.throws(()=>cmd('preview',announce(keys,{announce:n})),/用户决定/);
+  cmd('mode',{mode:'execute'});
+  assert.throws(()=>cmd('preview',args),/仅限闲聊和议题/);
+  assert.equal(calls.length,1);
+  assert.equal(cmd('work').decisions.length,0);
+});
+
+test('传达回执不明先停，重启后只核对原回复，不续发、不把回复解析成新卡片',async t=>{
+  const {cmd,calls,keys,restart}=fixture(t);
+  cmd('send',confirmAnnouncement(cmd('preview',announce(keys,{text:'请核对'}))));
+  calls[0].reject(new Error('lost'));
+  await settle();
+  assert(cmd('status').pending);
+  restart();
+  assert.throws(()=>cmd('preview',announce(keys,{announce:1})),/回执/);
+  cmd('recover');
+  await settle();
+  const result=cmd('status');
+  assert(!result.card && !result.active && !result.pending);
+  assert.equal(result.posts.at(-1).kind,'decisionReply');
+  assert.equal(result.budget.used,1);
+  assert.equal(calls.length,1);
+});
+
 test('只解析末尾明示问题，保留无选项的手写入口，忽略示例、引文、混合和越界',()=>{
+  const choice='【决策】怎么提醒？ | 静默 | 声音';
+  assert.deepEqual(parseQuestions(choice+'\n**提案 · 提醒待拍板**\n**留待讨论** 离座 · 是否再次提醒？'),parseQuestions(choice));
+  assert.deepEqual(parseQuestions(choice+'\n**建议下一席 · 2 号**'),parseQuestions(choice));
+  assert.equal(parseQuestions(choice+'\n**原话仅供举例**'),undefined);
+  assert.equal(parseQuestions('**提案 · 提醒待拍板**'),undefined);
   assert.deepEqual(parseQuestions('【询问】**题目** | **加粗** | *推荐').questions[0].options,
     [{text:'**加粗**',recommended:false},{text:'推荐',recommended:true}]);
   assert.deepEqual(parseQuestions('一条建议\n【决策·多选】选哪些？｜*甲（更快）｜乙\n【决策】备注？\n【议】提案 | 项目 | 待拍板'),{
@@ -253,7 +394,8 @@ test('再聊两次期间答卡只续余下的一次，显示原批准的总次�
   const wait=await finish('【询问】需要举例吗？');
   assert.equal(wait.card.resume.calls,1);
   submit(wait.card.id,[{picks:[],custom:'需要'}],true);
-  assert.match(calls[3].prompt,/本轮已用 4\/4 次 · 本次续聊已用 2\/2 次/);
+  assert.match(calls[3].prompt,/^【圆桌 · 隔离卡片｜议题讨论】/);
+  assert.doesNotMatch(calls[3].prompt,/\d+\/\d+|本轮已用|续聊已用/);
   const last=await finish('给出示例');
   assert.equal(last.budget.used,4);
   assert.equal(calls.length,4);

@@ -55,10 +55,11 @@ public partial class RoundView
             Status.Text="已更新成员。未发消息，下次发送请重新核对名单和可见历史。";
         });
     }
-    private bool HasMemberDraft(string table)
+    internal void MarkChangedRosters(IEnumerable<string> tables)=>changedRosters.UnionWith(tables);
+    internal bool HasMemberDraft(string table)
     {
         if(table==peer) RememberQuick();
-        return HasComposerDraftFor(table) || WorkPanel.HasMemberDraftFor(table) ||
+        return HasComposerDraftFor(table) || HasStoredWorkDraft(table) || WorkPanel.HasMemberDraftFor(table) ||
             (table==peer?quotes.Count>0:drafts.GetValueOrDefault(table).Quotes is {Length:>0}) ||
             quickDrafts.Any(x=>x.Key.Desk==table && (!string.IsNullOrWhiteSpace(x.Value.Text)
                 || x.Value.Sources.Length>0 || x.Value.Repo.Length>0));
@@ -67,9 +68,13 @@ public partial class RoundView
 
 public partial class MemberWindow : Window
 {
+    internal enum Purpose { Seats, Add, Rebind, Edit }
+    private readonly Purpose purpose;
+    internal string? SavedKey {get;private set;}
     internal record Card(string Id,string Key,string Name,string Role,string Avatar,Session Session,Session[] Prior);
     internal record BindingInfo(string? Id,string? Alias);
-    internal record Catalog(Card[] Cards,Dictionary<string,BindingInfo> Seats,Dictionary<string,Session> Former);
+    internal record DirectInfo(string Command,string? Problem);
+    internal record Catalog(Card[] Cards,Dictionary<string,BindingInfo> Seats,Dictionary<string,Session> Former,DirectInfo Direct);
     private record DeskChange(string Peer,string Title,string? Before,string Label,int[] Selected);
     private record Review(string Token,DeskChange[] Effects);
     private record Hit(string Key,string Result);
@@ -99,8 +104,9 @@ public partial class MemberWindow : Window
     internal bool RosterChanged {get;private set;}
 
     internal MemberWindow(CoreClient core,string? desk,string title,Session[] available,List<Session> seats,
-        Dictionary<string,string> aliases,Catalog book,string? key,Func<string,bool> draft)
+        Dictionary<string,string> aliases,Catalog book,string? key,Func<string,bool> draft,Purpose purpose=Purpose.Seats)
     {
+        this.purpose=purpose;
         client=core;
         peer=desk;
         items=available;
@@ -112,7 +118,23 @@ public partial class MemberWindow : Window
         Width=Math.Min(Width,SystemParameters.WorkArea.Width);
         Height=Math.Min(Height,SystemParameters.WorkArea.Height);
         Closing+=(_,e)=>e.Cancel=!IsEnabled;
-        Heading.Text=peer==null?"通讯录  /  邀请成员":"通讯录  /  "+title;
+        Heading.Text=peer==null?"邀请成员":"管理成员  /  "+title;
+        if(purpose!=Purpose.Seats) {
+            if(desk!=null || seats.Count!=0) throw new InvalidOperationException("管理联系人时不能指定圆桌席位。");
+            var card=book.Cards.FirstOrDefault(c=>c.Key==key);
+            if(purpose!=Purpose.Add && card==null) throw new InvalidOperationException("原绑定已变化，请刷新通讯录。");
+            Title=Heading.Text=purpose switch {
+                Purpose.Add=>"添加联系人 · 选择原会话", Purpose.Rebind=>"为「"+card!.Name+"」换绑原会话", _=>"编辑联系人"
+            };
+            Done.Content="取消";
+            Scope.Visibility=DirectPanel.Visibility=Visibility.Collapsed;
+            if(purpose==Purpose.Edit) {
+                MinWidth=420;
+                Width=Math.Min(Width,520);
+                CandidateList.Visibility=Visibility.Collapsed;
+                CandidateWidth.Width=CandidateGap.Width=new GridLength(0);
+            }
+        }
         HistoryScope.ItemsSource=new[]{"从现在开始","决定","纪要（决定与收尾）","指定原话编号，空格分隔，最多 8 条","全部公开发言"};
         HistoryScope.SelectionChanged+=(_,_)=>Numbers.Visibility=Show(HistoryScope.SelectedIndex==3);
         HistoryScope.SelectedIndex=0;
@@ -125,6 +147,10 @@ public partial class MemberWindow : Window
     private bool Linked(Row row)=>row.Card!=null && Book.Seats.GetValueOrDefault(row.Item.Key)?.Id==row.Card.Id;
     private void Rebuild(string? focus=null)
     {
+        ConsultCommand.Text=Book.Direct.Command;
+        DirectHint.Text=Book.Direct.Problem??(Book.Cards.Length<2?
+            "添加至少两张正式身份牌即可互发短讯，无需同桌。":
+            "正式联系人可以跨桌互发短讯。临时成员和历任会话不在收件名单内。");
         var cards=Book.Cards.ToDictionary(c=>c.Key);
         var actual=items.ToDictionary(s=>s.Key);
         var seats=Members.ToDictionary(s=>s.Key);
@@ -138,11 +164,12 @@ public partial class MemberWindow : Window
                     actual.TryGetValue(s.Key,out var item) && item.Problem==null,
                     member==null && Book.Former.ContainsKey(s.Key));
             }).ToArray();
-        original=null;
+        original=purpose==Purpose.Rebind?catalog.Single(r=>r.Item.Key==focus && r.Card!=null):null;
         Query.Clear();
-        Scope.SelectedIndex=focus!=null?3:Book.Cards.Length>0?0:2;
+        bool picking=purpose is Purpose.Add or Purpose.Rebind;
+        Scope.SelectedIndex=picking?2:focus!=null?3:Book.Cards.Length>0?0:2;
         ResetFilter();
-        if(focus==null) return;
+        if(focus==null || picking) return;
         Rows.SelectedItem=catalog.FirstOrDefault(r=>r.Item.Key==focus);
         if(Rows.SelectedItem!=null) Rows.ScrollIntoView(Rows.SelectedItem);
         else Notice.Text="无法核实历史作者。没有自动选择替代会话。";
@@ -156,13 +183,16 @@ public partial class MemberWindow : Window
     private void Filter()
     {
         var query=Query.Text.Trim();
-        var rows=catalog.Where(r=>(Scope.SelectedIndex switch {
+        var rows=catalog.Where(r=>(purpose==Purpose.Seats || purpose==Purpose.Edit || r.Card==null) &&
+            (Scope.SelectedIndex switch {
             0=>r.Card!=null,1=>r.Seated,2=>r.Available,_=>true}) &&
             (hits==null || hits.Contains(r.Item.Key)) &&
             (r.Caption+" "+r.Card?.Name+" "+r.Card?.Role+" "+r.Detail).Contains(query,StringComparison.OrdinalIgnoreCase)).ToArray();
         Rows.ItemsSource=rows;
         Rows.SelectedIndex=-1;
-        ListNote.Text=Scope.SelectedIndex==0 && Book.Cards.Length==0?"通讯录暂无身份牌。切换到「本机原会话」可添加。":
+        ListNote.Text=purpose is Purpose.Add or Purpose.Rebind?
+            (rows.Length==0?"没有匹配的未绑定原会话。请核对筛选或刷新通讯录。":$"{rows.Length} 条未绑定的本机原会话"):
+            Scope.SelectedIndex==0 && Book.Cards.Length==0?"通讯录暂无身份牌。切换到「本机原会话」可添加。":
             rows.Length==0?"没有匹配的会话。请切换范围或修改筛选。":$"{rows.Length} 条候选  ·  核对编号后选择";
         int count=rows.Count(r=>r.Available);
         FindPhrase.IsEnabled=count is >0 and <=12 && hits==null;
@@ -178,6 +208,7 @@ public partial class MemberWindow : Window
         try { await task(); }
         catch(Exception e) { Notice.Text=e.Message; }
         finally { IsEnabled=true; }
+        if(purpose!=Purpose.Seats && Changed) DialogResult=true;
     }
     private async void FindClicked(object sender,RoutedEventArgs e)=>await Run(async()=>{
         var keys=Rows.Items.Cast<Row>().Where(r=>r.Available).Select(r=>r.Item.Key).ToArray();
@@ -193,11 +224,12 @@ public partial class MemberWindow : Window
     private void Selected(object sender,SelectionChangedEventArgs e)=>SelectedRow();
     private void SelectedRow()
     {
-        Changing.Visibility=Show(original!=null);
+        Changing.Visibility=Show(original!=null && purpose==Purpose.Seats);
         ChangingTitle.Text="正在为 "+original?.Caption+" 选择接任会话";
         var row=Rows.SelectedItem as Row;
         Details.Visibility=Show(row!=null);
-        Empty.Text=row!=null?"":original==null?"选择左侧联系人查看身份牌，或切到「本机原会话」添加临时成员。":"从左侧选择另一条原会话。";
+        Empty.Text=row!=null?"":purpose==Purpose.Add?"先从左侧选一条原会话，再填写联系人名字。":
+            original==null?"选择左侧联系人查看身份牌，或切到「本机原会话」添加临时成员。":"从左侧选择另一条原会话。";
         if(row==null) return;
         var card=row.Card;
         bool active=row.Seated && peer!=null,known=card!=null,changing=original!=null;
@@ -227,6 +259,14 @@ public partial class MemberWindow : Window
         Attach.Visibility=Show(!changing && active && known && !Linked(row));
         Change.Visibility=Show(!changing && (active || known));
         Leave.Visibility=Show(!changing && active);
+        if(purpose!=Purpose.Seats) {
+            AliasPanel.Visibility=RoleInfo.Visibility=Change.Visibility=DeleteCard.Visibility=Previous.Visibility=Visibility.Collapsed;
+            SeatActions.Visibility=Show(changing);
+            Profile.Header="联系人资料";
+            Profile.IsExpanded=!changing;
+            Save.Content=known?"保存修改":"核对并添加";
+            Save.Style=(Style)FindResource("Primary");
+        }
     }
     private void ChangeClicked(object sender,RoutedEventArgs e)
     {
@@ -256,7 +296,16 @@ public partial class MemberWindow : Window
     private async void Modify(string action)=>await Run(async()=>{
         var row=(Row)Rows.SelectedItem;
         var from=original??row;
-        bool deleting=action=="delete";
+        if(action=="delete") {
+            var result=await DeleteAsync(this,client,peer,from.Card!,from.Detail);
+            if(result==null) return;
+            Book=result;
+            Changed=true;
+            Rebuild();
+            Scope.SelectedIndex=0;
+            Notice.Text="身份牌已删除。原会话、席位和历史记录已保留。";
+            return;
+        }
         bool global=action=="replace" && from.Card!=null && (!from.Seated || peer==null || Linked(from));
         var key=from.Item.Key;
         var numbers=Numbers.Text.Split([' ', ',', '，', '、', '#'],StringSplitOptions.RemoveEmptyEntries)
@@ -271,20 +320,17 @@ public partial class MemberWindow : Window
             return;
         }
         string header=action switch {
-            "delete"=>"删除通讯录身份牌",
             "register"=>"新增正式联系人","profile"=>"修改所有关联桌的身份牌","alias"=>"更新本桌备注",
             "remove"=>"从本桌移出，保留历史","attach"=>"关联已有身份牌","join"=>"邀请成员到本桌",
             _=>global?"为正式联系人换绑，影响所有关联桌":"仅为本桌临时成员换绑"
         };
         string info=from.Caption+"\n"+from.Detail;
-        if(deleting) {
-            info=$"删除「{from.Card!.Name}」的身份牌和牌内历任名单？\n"+
-                "原会话、历史发言和回执都会保留，历任成员的原话仍可在原桌查看。\n\n"+
-                from.Detail.TrimEnd()+"\n\n"+(changes.Length==0?"没有关联圆桌。":
-                    $"以下 {changes.Length} 张桌的席位将转为临时成员，保留各桌当前称呼。");
-        }
         if(original!=null) info+="\n\n接任会话\n"+row.Detail;
         if(action is "register" or "profile") info+="\n\n身份牌　"+command.avatar+" "+command.name+"　"+command.role;
+        if(action=="register" || global && action=="replace")
+            info+="\n\n绑定的原会话可以与其他正式联系人互发短讯，无需同桌。每轮可主动问一人一次，会消耗对方额度。";
+        if(global && action=="replace")
+            info+="\n原绑定的短讯联系人码将失效。已发出的消息无法撤回。";
         foreach(var d in changes) {
             var range=d.Selected.Length>0?$"可补收 {d.Selected.Length} 条公开发言　#"+string.Join("、#",d.Selected.Take(8))+
                 (d.Selected.Length>8?"…":""):"不补收旧发言";
@@ -292,11 +338,12 @@ public partial class MemberWindow : Window
                 (action is "join" or "replace"?"\n"+range:"");
         }
         if(global) info+="\n\n原席的历史和回执保留。接任者需重新核对授权，不继承原席的已读记录。";
-        if(!ConfirmChanges(header,info,deleting?"确认删除":"确认")) return;
+        if(!ConfirmChanges(this,header,info,"确认")) return;
         Book=(await client.SendAsync(new {op="round.members.apply",peer,token=review.Token,confirmed=true})).Deserialize<Catalog>(options)!;
         if(action is "join" or "remove" or "replace")
             foreach(var change in changes) ChangedDesks.Add(change.Peer);
         Changed=true;
+        if(purpose!=Purpose.Seats) { SavedKey=row.Item.Key; return; }
         if(peer!=null && changes.Any(d=>d.Peer==peer)) {
             var updated=(await client.SendAsync(new {op="round.status"})).GetProperty("selected").Deserialize<Session[]>(options)!;
             RosterChanged|=!Members.Select(s=>s.Key).SequenceEqual(updated.Select(s=>s.Key));
@@ -308,20 +355,31 @@ public partial class MemberWindow : Window
             aliases.Remove(key);
         }
         Rebuild();
-        // Deleting the last contact must not silently switch to the full native session list.
-        if(deleting) Scope.SelectedIndex=0;
-        Notice.Text=deleting?"身份牌已删除。原会话、席位和历史记录已保留。":
-            header+"已完成。"+(peer==null && global && from.Seated?"请重新选入接任会话。":"未发消息。");
+        Notice.Text=header+"已完成。"+(peer==null && global && from.Seated?"请重新选入接任会话。":"未发消息。");
     });
-    private bool ConfirmChanges(string heading,string info,string confirmLabel)
+    internal static async Task<Catalog?> DeleteAsync(Window owner,CoreClient client,string? peer,Card card,string detail)
     {
-        var yes=new Button {Content=confirmLabel,Style=(Style)FindResource("Primary"),Margin=new Thickness(10,0,0,0)};
+        var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var review=(await client.SendAsync(new {op="round.members.preview",peer,action="delete",key=card.Key,cardId=card.Id}))
+            .Deserialize<Review>(json)!;
+        var info=$"删除「{card.Name}」的身份牌和牌内历任名单？\n"+
+            "原会话、历史发言和回执都会保留，历任成员的原话仍可在原桌查看。\n\n"+
+            detail.TrimEnd()+"\n\n"+(review.Effects.Length==0?"没有关联圆桌。":
+                $"以下 {review.Effects.Length} 张桌的席位将转为临时成员，保留各桌当前称呼。")+
+            "\n原绑定的短讯联系人码将失效。已发出的消息无法撤回。";
+        foreach(var d in review.Effects) info+="\n\n"+d.Title+"  ·  "+d.Peer[^8..]+"  →  "+d.Label;
+        if(!ConfirmChanges(owner,"删除通讯录身份牌",info,"确认删除")) return null;
+        return (await client.SendAsync(new {op="round.members.apply",peer,token=review.Token,confirmed=true})).Deserialize<Catalog>(json)!;
+    }
+    private static bool ConfirmChanges(Window owner,string heading,string info,string confirmLabel)
+    {
+        var yes=new Button {Content=confirmLabel,Style=(Style)owner.FindResource("Primary"),Margin=new Thickness(10,0,0,0)};
         var buttons=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,
             Margin=new Thickness(0,14,0,0),Children={new Button {Content="取消",IsCancel=true},yes}};
         DockPanel.SetDock(buttons,Dock.Bottom);
-        var dialog=new Window {Owner=this,WindowStartupLocation=WindowStartupLocation.CenterOwner,Title=heading,
-            Width=Math.Min(550,ActualWidth),Height=Math.Min(470,ActualHeight),Background=Background,Foreground=Foreground,
-            FontFamily=FontFamily,FontSize=FontSize,ShowInTaskbar=false,
+        var dialog=new Window {Owner=owner,WindowStartupLocation=WindowStartupLocation.CenterOwner,Title=heading,
+            Width=Math.Min(550,owner.ActualWidth),Height=Math.Min(470,owner.ActualHeight),Background=owner.Background,Foreground=owner.Foreground,
+            FontFamily=owner.FontFamily,FontSize=owner.FontSize,ShowInTaskbar=false,
             Content=new DockPanel {Margin=new Thickness(20),Children={buttons,new ScrollViewer {
                 VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Content=new TextBlock {
                     Text=info+"\n\n本次只更新成员，不调用模型。",TextWrapping=TextWrapping.Wrap

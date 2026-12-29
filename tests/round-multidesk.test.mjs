@@ -131,7 +131,7 @@ test('执行聊天 · 空闲席每人一次，只给本条，先回的答复不�
   assert.equal(result.posts[1].batchId,offer.batchId);
   for(const {job} of calls.slice(1)) {
     assert.match(job.prompt,/执行中闲聊/);
-    assert.ok(job.prompt.includes(job.messageId) && job.prompt.includes('界面怎么摆？'));
+    assert.ok(!job.prompt.includes(job.messageId) && job.prompt.includes('界面怎么摆？'));
     assert.doesNotMatch(job.prompt,/私下任务|验收|另一席回答/);
     assert.deepEqual(job.included,[2]);
   }
@@ -279,7 +279,8 @@ test('多桌 · 切换只改变视图，异席并发的进度、原话、通知�
   assert.notEqual(calls[0].job.messageId,calls[1].job.messageId);
   for(const [i,title] of ['甲桌','乙桌'].entries()) {
     const {prompt,messageId}=calls[i].job;
-    assert.ok(prompt.startsWith('【圆桌 · '+title+'｜议题讨论 1/1 · '+messageId+'】'));
+    assert.ok(prompt.startsWith('【圆桌 · '+title+'｜议题讨论 1/1】'));
+    assert(!prompt.includes(messageId));
   }
   assert.throws(()=>cmd('stop',{peer:a}),/没有|改变/);
   assert.ok(open(a).active);
@@ -295,6 +296,58 @@ test('多桌 · 切换只改变视图，异席并发的进度、原话、通知�
   assert.equal(state().budget.used,1);
   assert.deepEqual(open(a).posts.map(p=>p.text),['甲问题','甲答复']);
   assert.equal(state().budget.used,1);
+});
+
+test('计划任务跨桌排队不扣次，轮到前改验收节点即作废旧预览',async t=>{
+  const {cmd,create,ask,send,state,calls,keys}=fixture(t);
+  create('占用');
+  ask('另一桌');
+  create('执行');
+  cmd('mode',{mode:'execute'});
+  const view=()=>cmd('coop.view');
+  const act=(op,args={})=>cmd('coop.'+op,{stamp:view().stamp,confirmed:true,...args});
+  const spec={goal:'总目标',scope:'纯文字',total:1,minutes:0,leader:keys[0],
+    members:keys.slice(0,2).map(key=>({key,bias:'正常',cap:1})),
+    steps:[{no:1,to:keys[0],goal:'测试',scope:'只读',acceptance:'回报',after:[],locked:true,gate:false,review:false,repo:'',edit:''}]};
+  act('approve',{token:act('preview',{spec}).token});
+  const dispatch=()=>send({work:{kind:'task',to:keys[0],stepNo:1,projectId:view().id,version:view().revision}});
+  dispatch();
+  assert.equal(state().waiting.length,1);
+  assert.equal(view().info.used,0);
+  act('gate',{no:1});
+  calls[0].finish('回报');await tick();
+  assert.equal(calls.length,1);
+  assert.equal(view().info.used,0);
+  assert.equal(state().waiting.length,0);
+  dispatch();
+  assert.equal(calls.length,2);
+  calls[1].finish('测试');await tick();
+  assert.equal(view().info.used,1);
+  assert.equal(view().info.waiting,1);
+});
+
+test('多桌 · 自动开场优先空闲成员，全忙时仍排队且不能扩大参与名单',async t=>{
+  const {cmd,create,ask,calls,keys,state,cancel}=fixture(t);
+  create('甲桌');
+  ask('第一席忙');
+  create('乙桌',[0,1,2]);
+  const plan={strategy:'auto',autoLead:true,text:'新话题',order:keys.slice(0,2)};
+  const free=cmd('preview',plan);
+  assert.deepEqual(free.order,[keys[1],keys[0]]);
+  assert.equal(free.targets[0].waitHint,undefined);
+  assert.match(free.targets[1].waitHint,/排队/);
+  ask('第二席忙',[1]);
+  create('丙桌',[0,1,3]);
+  const held=cmd('preview',plan);
+  assert.deepEqual(held.order,plan.order);
+  assert.match(held.openingReason,/排队/);
+  cmd('send',{token:held.token,acceptAuto:true,acceptQueue:true});
+  assert.equal(calls.length,2);
+  assert.equal(state().waiting[0].key,keys[0]);
+  assert.ok(!state().budget?.used);
+  cancel(state().waiting[0].id);
+  calls[0].finish('第一席完成');calls[1].finish('第二席完成');await tick();
+  assert.equal(calls.length,2);
 });
 
 test('多桌 · 同一席三桌先到先发，排队不落发言、不扣次，接力只继承水位',async t=>{

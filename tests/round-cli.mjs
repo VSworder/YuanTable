@@ -19,6 +19,9 @@ import assert from 'node:assert/strict';
 import { Rounds } from '../src/core/rounds.mjs';
 import { SessionWire } from '../src/core/session-wire.mjs';
 import { proposeHelp, helpStatus } from '../src/core/round-help.mjs';
+import { handleHook } from '../src/core/task-hook.mjs';
+import { editCommand } from '../src/core/yt.mjs';
+import { codexHookTurn } from '../src/core/codex-session.mjs';
 import { pollOnce } from '../src/core/relay/agy-sidecar.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -33,6 +36,7 @@ const multi=dynamic || process.argv.includes('--multi');
 const opening=dynamic?first+'\n【建议下一席】3':first;
 const cOnly='internal-C-'+randomUUID(),other='补充第三方的约束。';
 const answers=['A-ready','A-segment-ready',...(multi?['C-ready']:[]),opening,...(multi?[other]:[]),third,'停止后送达的答复'];
+let holdAnswer;
 const server=createServer(async (req,res)=>{
   const path=req.url.split('?')[0];
   if(path!=='/v1/responses')return res.writeHead(404).end();
@@ -42,6 +46,7 @@ const server=createServer(async (req,res)=>{
   set.push(JSON.stringify(body.input));
   const text=answers[set.length-1];
   if(!text)return res.writeHead(400).end();
+  if(holdAnswer?.index===set.length) await holdAnswer.promise;
   res.writeHead(200,{'content-type':'text/event-stream'});
   let sequence_number=0;
   function send(type,fields) {
@@ -405,8 +410,72 @@ try {
     assert.equal(inputs.a.length,calls+2);
     console.log('Execution chat: one native '+(queued?'queue':'exec')+' task, idle App and delayed named chat verified');
   }
+  if(process.argv.includes('--meeting')) {
+    const until=async predicate=>{
+      const end=Date.now()+45000;
+      while(!predicate()) {
+        assert(Date.now()<end,'Meeting timeout: '+cmd('status').phase);
+        await pause(60);
+        if(wire.bridge.jobs.size || Date.now()-wire.last>1000) await poll();
+      }
+    };
+    const owner=key(a.session),guest=key(id);
+    const {peer}=cmd('create',{...selected,title:'会外咨询测试'});
+    const {helpId}=proposeHelp(tmp,'暂不绑定','只分享这条问题',true);
+    await poll();
+    const proposal=cmd('meeting.preview',{peer,helpId,owner,seats:[guest]});
+    assert.equal(proposal.extra,2);
+    answers.splice(inputs.a.length,0,'短会已归纳');
+    const {title}=cmd('meeting.send',{peer,token:proposal.token,acceptQueue:queued,acceptMeeting:true});
+    await until(()=>!rounds.busy);
+    const child=cmd('recent').find(s=>s.title===title);
+    assert(child && helpStatus(tmp,helpId).status==='answered',child?.status);
+    assert.equal(cmd('status').posts.length,0);
+    assert.equal(cmd('open',{peer:child.peer}).posts.at(-1).text,'短会已归纳');
+    assert(inputs.b.at(-1).includes('只分享这条问题') && !inputs.b.at(-1).includes(aOnly));
+    assert(inputs.a.at(-1).includes('短会回传'));
+    console.log('External meeting: confirmed isolated guest and original Codex '+review.targets[0].route+' return OK');
+    if(queued) {
+      // Hold the local fixture answer while the real queue owns the turn.
+      // Supply a synthetic tool event without editing the user's hook setup.
+      wire.access={configureWire(){},hook:()=>({installed:true,guarded:true,revision:'test-only'})};
+      cmd('open',{peer});
+      cmd('mode',{peer,mode:'execute'});
+      await poll();
+      const count=inputs.a.length;
+      answers.splice(count,0,'原任务已汇报','核对短会回传');
+      holdAnswer={...Promise.withResolvers(),index:count+1};
+      const p=cmd('preview',{peer,work:{kind:'task',to:owner,goal:'不可转发的原任务',scope:'模拟',acceptance:'只作文字回报'},
+        meeting:{seats:[guest],limit:1,wake:true}});
+      cmd('send',{peer,token:p.token,acceptWork:true,acceptQueue:true,acceptMeeting:true});
+      await until(()=>inputs.a.length===count+1);
+      const job=rounds.table.executions[0];
+      await until(()=>codexHookTurn(job));
+      const prefix=job.prompt.split('\n').find(line=>line.startsWith('& ')),token=prefix.split(' ').at(-1);
+      assert.deepEqual(await handleHook(tmp,'codex',{hook_event_name:'PreToolUse',session_id:a.session,
+        turn_id:codexHookTurn(job),transcript_path:job.item.file,cwd:job.item.cwd,
+        tool_name:'Bash',tool_input:{command:prefix+" meet '2' '核对一个约束'"}}),{});
+      const ack=await editCommand(['--task',token,'meet','2','核对一个约束'],tmp);
+      await until(()=>cmd('status').executions[0]?.phase.includes('待查收'));
+      assert.equal(inputs.a.length,count+1);
+      assert.match(inputs.b.at(-1),/核对一个约束/);
+      assert.doesNotMatch(inputs.b.at(-1),/不可转发的原任务|--task/);
+      holdAnswer.resolve();
+      await until(()=>!rounds.busy);
+      assert.equal(cmd('status').posts.at(-1).text,'原任务已汇报',cmd('status').phase);
+      const shortPeer=cmd('status').posts[0].shortPeer;
+      assert(shortPeer && !cmd('recent').some(s=>s.peer===shortPeer));
+      const returned=cmd('open',{peer:shortPeer});
+      assert.equal(returned.title,ack.title);
+      assert.equal(returned.posts.at(-1).text,'核对短会回传',returned.phase);
+      assert.equal(inputs.a.length,count+2);
+      assert.equal(returned.budget.used,2);
+      console.log('Task meeting: live CLI queue turn + simulated PreToolUse, one isolated App consult and one sealed Codex return OK');
+    }
+  }
   console.log('Segmented Codex '+review.targets[0].route+' -> simulated agentapi -> '+(multi?'second Codex exec -> ':'')+'original active segment OK; private markers isolated');
 } finally {
+  holdAnswer?.resolve();
   rounds?.close();
   if(app && app.exitCode===null) {
     app.stdin.end();

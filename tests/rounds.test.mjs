@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { zstdCompressSync } from 'node:zlib';
+import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate as step } from 'node:timers/promises';
 import { Rounds } from '../src/core/rounds.mjs';
-import { codexFailure, codexIndex, pinCodex, resumeCodex, codexReceipt, queueAck } from '../src/core/codex-session.mjs';
+import { armParticipant, participantPlan, participate, setParticipant } from '../src/core/participant.mjs';
+import { codexFailure, codexIndex, pinCodex, resumeCodex, codexReceipt, codexHookTurn, directCodexTurn, queueAck } from '../src/core/codex-session.mjs';
 import { identity, SessionWire, digest } from '../src/core/session-wire.mjs';
 import { configure } from '../tools/table-sidecar.mjs';
 import { allowedDesktop, snapshot, readTurn, DesktopBridge, sign } from '../src/core/relay/agy-desktop.mjs';
@@ -51,6 +53,150 @@ function setup(t) {
   restart();
   return {cmd,wire,calls:wire.calls,restart,send,items,choose,reorder,db};
 }
+function checkAutoPrompt(prompt) {
+  // Count only the generated instructions. A quoted post may contain fractions.
+  const header=prompt.split(/\n\n#\d+ /,1)[0];
+  assert.match(header,/^【圆桌 · 测试桌｜(?:转入)?(?:闲聊|议题讨论|本轮收尾)】/);
+  assert.doesNotMatch(header,/\d+\/\d+|本轮已用|续聊已用|本轮只余|次数为上限/);
+}
+test('正式参会只匹配本次投递，首次入桌、接话、切换和压缩后恢复互不串席',async t=>{
+  const {cmd,wire,calls,items}=setup(t);
+  const dir=wire.participantDir=path.join(items[0].cwd,'participant');
+  for(const {harness} of items) setParticipant(dir,harness,true);
+  cmd('mode',{mode:'chat'});
+  const [a,b]=items.map(identity);
+  const start=(order,text)=>cmd('send',{token:cmd('preview',{text,order,close:false}).token});
+  start([a,b,a],'示例私密词\n第二段');
+  const consume=async (k,load)=>{
+    const job=calls[k],{item,prompt,participant}=job;
+    const {harness:engine,id,cwd}=item;
+    assert.equal(participant.change,load);
+    assert(!prompt.includes(job.messageId) && !prompt.includes('【询问】'));
+    const codex=engine==='codex';
+    const signal=codex?{cwd,session_id:id,turn_id:'test',hook_event_name:'UserPromptSubmit',prompt}:
+      {cwd,conversationId:id,rootConversationId:id,hookEventName:'PreInvocation',invocationNum:0,workspacePaths:[cwd],lastUserInput:prompt};
+    assert.equal(participate(dir,engine,signal),undefined);
+    const finish=armParticipant(dir,job);
+    assert.equal(participate(dir,engine,{...signal,cwd:path.join(cwd,'other')}),undefined);
+    assert.equal(participate(dir,engine,{...signal,session_id:'other',conversationId:'other'}),undefined);
+    assert.equal(participate(dir,engine,{...signal,prompt:prompt+'!',lastUserInput:prompt+'!'}),undefined);
+    const out=participate(dir,engine,signal);
+    const note=codex?out?.hookSpecificOutput.additionalContext:out?.injectSteps[0].systemMessage.systemMessage;
+    if(participant.strategy==='自动接话') {
+      checkAutoPrompt(prompt);
+      assert.doesNotMatch(note??'',/\d+\/\d+|本轮已用|续聊已用|本轮只余/);
+    }
+    if(load==='reuse') assert.equal(note,undefined);
+    else {
+      assert.equal(note.includes('【询问】'),load==='load');
+      assert(!note.includes('示例私密词'));
+      assert.equal(createHash('sha256').update(note).digest('hex'),participant.expected);
+    }
+    assert.equal(participate(dir,engine,signal),undefined);
+    finish(true);
+    job.finish('第'+k+'条回复');
+    await step();
+  };
+  await consume(0,'load');
+  assert.match(calls[0].prompt,/\n\n#1 用户\n示例私密词\n　第二段/);
+  await consume(1,'load');
+  await consume(2,'reuse');
+  cmd('mode',{mode:'topic'});
+  start([b,a],'议题');
+  await consume(3,'delta');
+  await consume(4,'delta');
+  const {id,cwd}=items[0];
+  participate(dir,'codex',{cwd,session_id:id,hook_event_name:'PostCompact'});
+  start([a],'补充');
+  await consume(5,'load');
+  cmd('mode',{mode:'chat'});
+  const automatic=cmd('preview',{strategy:'auto',text:'尺寸为 1/2',order:[a,b],limit:3,perSeat:2});
+  cmd('send',{token:automatic.token,acceptAuto:true});
+  assert.match(calls[6].prompt,/尺寸为 1\/2/);
+  await consume(6,'load');
+  await consume(7,'load');
+  await consume(8,'reuse');
+  const state=fs.readdirSync(dir).map(f=>fs.readFileSync(path.join(dir,f),'utf8')).join('');
+  for(const value of [id,cwd,'示例私密词','第二段','条回复']) assert(!state.includes(value));
+  assert.equal(participantPlan(dir,items[0],'different','议题','固定顺序').change,'load');
+});
+test('桌面压缩后下一次正式投递重载一次，重复预览与后续私聊不吞掉补载',async t=>{
+  const {cmd,wire,calls,items,choose,restart}=setup(t);
+  const agy=items[1],{cwd,id}=agy;
+  const dir=wire.participantDir=path.join(cwd,'participant');
+  const file=path.join(cwd,'transcript.jsonl');
+  Object.assign(agy,{source:'desktop',file});
+  let index=0;
+  const add=(type,source,content)=>fs.appendFileSync(file,JSON.stringify({step_index:index++,
+    type,source,content,status:'DONE',created_at:'2026-12-22T11:20:08Z'})+'\n');
+  const advance=()=>add('PLANNER_RESPONSE','MODEL','普通答复');
+  const compress=()=>add('CHECKPOINT','SYSTEM','私有摘要');
+  advance();
+  wire.pin=item=>{
+    if(item.harness!=='agy') return {version:1};
+    const {size,ino,birthtimeMs}=fs.statSync(file);
+    return {size,ino,birthtimeMs,step:index-1,anchor:digest(index)};
+  };
+  choose(items,'压缩测试');
+  setParticipant(dir,'agy',true);
+  cmd('mode',{mode:'chat'});
+  const talk=async expected=>{
+    const input={order:[identity(agy)],close:false,text:'第'+calls.length+'问'};
+    cmd('preview',input);
+    cmd('send',{token:cmd('preview',input).token});
+    const job=calls.at(-1);
+    assert.equal(job.participant.change,expected);
+    assert(!job.prompt.includes('私有摘要'));
+    const done=armParticipant(dir,job);
+    const response=participate(dir,'agy',{cwd,conversationId:id,rootConversationId:id,
+      hookEventName:'PreInvocation',invocationNum:0,workspacePaths:[cwd],lastUserInput:job.prompt});
+    const note=response?.injectSteps[0].systemMessage.systemMessage;
+    assert.equal(!!note,expected!=='reuse');
+    if(note) assert.equal(note.includes('【询问】'),expected==='load');
+    done(true);
+    advance();
+    job.finish('已回答');
+    await step();
+  };
+  await talk('load');
+  add('PLANNER_RESPONSE','MODEL','正文里的 CHECKPOINT 不算');
+  await talk('reuse');
+  compress();
+  await talk('load');
+  await talk('reuse');
+  compress();
+  for(let i=0;i<100;i++) add('PLANNER_RESPONSE','MODEL','私聊'.repeat(600));
+  restart();
+  cmd('mode',{mode:'topic'});
+  await talk('load');
+  await talk('reuse');
+  cmd('mode',{mode:'chat'});
+  await talk('delta');
+  for(const name of fs.readdirSync(dir)) assert(!fs.readFileSync(path.join(dir,name),'utf8').includes('私有摘要'));
+});
+test('插件漏接时保留已核实的回复并停止转发，重新预览明确提示已降级',async t=>{
+  const {cmd,wire,items,calls}=setup(t);
+  const dir=wire.participantDir=path.join(items[0].cwd,'participant');
+  setParticipant(dir,'agy',true);
+  wire.send=SessionWire.prototype.send;
+  wire.sendDesktop=async (job,signal,activity,deliver)=>{
+    calls.push(job);
+    assert.throws(()=>armParticipant(dir,job),/待核实/);
+    deliver('原窗口仍然答复了');
+  };
+  const order=items.map(identity).reverse();
+  const preview=()=>cmd('preview',{text:'测试未收到钩子确认',order});
+  cmd('send',{token:preview().token});
+  await step();
+  const status=cmd('status');
+  assert.equal(status.pending,false);
+  assert.equal(status.posts.at(-1).text,'原窗口仍然答复了');
+  assert.match(status.phase,/参会插件未确认/);
+  assert.match(preview().targets[0].hookNote,/恢复随消息/);
+  assert.equal(calls.length,1);
+  setParticipant(dir,'agy',false);
+  assert.equal(participantPlan(dir,items[1],'table','闲聊','自动接话'),undefined);
+});
 test('同名三席按会话补齐，重排保留历史，不同成员另开桌，草稿预览不能跨桌重放',async t=>{
   const {cmd,choose,reorder,calls,send,items,restart}=setup(t);
   const [a,b]=items;
@@ -70,9 +216,9 @@ test('同名三席按会话补齐，重排保留历史，不同成员另开桌�
     await step();
   }
   assert.equal(calls.length,4);
-  assert.match(calls[2].prompt,/Codex 1：甲的方案/);
-  assert.match(calls[2].prompt,/Antigravity App：乙的证据/);
-  assert.match(calls[3].prompt,/Codex 2：丙的意见/);
+  assert.match(calls[2].prompt,/Codex 1\n甲的方案/);
+  assert.match(calls[2].prompt,/Antigravity App\n乙的证据/);
+  assert.match(calls[3].prompt,/Codex 2\n丙的意见/);
   assert.doesNotMatch(calls[3].prompt,/甲的方案|问接口/);
   assert.match(cmd('status').phase,/4\/4/);
   restart();
@@ -107,7 +253,8 @@ test('相同三席独立建桌，重命名和调序保留桌号，消息按活�
     send(topic);
     for(let i=0;i<4;i++) {
       const call=calls[first+i];
-      assert(call.prompt.startsWith('【圆桌 · '+title+'｜议题讨论 '+(i+1)+'/4 · '+call.messageId+'】'));
+      assert(call.prompt.startsWith('【圆桌 · '+title+'｜'+(i===3?'本轮收尾':'议题讨论')+' '+(i+1)+'/4】'));
+      assert(!call.prompt.includes(call.messageId));
       call.finish(topic+i);
       await step();
     }
@@ -309,7 +456,7 @@ test('点名只核对被选席位，跳过离线引擎，重复发言按实际�
   cmd('send',{token:preview.token});
   for(const [i,k] of order.entries()) {
     assert.equal(identity(calls[i].item),k);
-    if(i>=2) assert(!calls[i].prompt.includes('用户：测试'));
+    if(i>=2) assert(!calls[i].prompt.includes('用户\n测试'));
     if(i) assert(calls[i].prompt.includes('发言'+(i-1)));
     calls[i].finish('发言'+i);await step();
   }
@@ -364,6 +511,68 @@ test('我要插话保留当前答复但暂停下一席，重开后把插话与�
   assert.equal(cmd('minutes').length,1);
   assert.equal(calls.length,4);
 });
+test('自然接话无需填写顺序和预算，开场轮换，引用不扩大名单，预览不消耗次数',async t=>{
+  const {cmd,items,choose,calls}=setup(t);
+  items.push({...items[0],id:randomUUID()});
+  choose(items);
+  const [a,b,c]=items.map(identity);
+  const preview=extra=>cmd('preview',{text:'先看看这项方案',strategy:'auto',...extra});
+  const first=preview();
+  assert.deepEqual(first.order,[a,b,c]);
+  assert.equal(first.autoLead,true);
+  assert.equal(first.calls,30);
+  assert.equal(first.budget.perSeat,30);
+  assert.equal(first.budget.roundMinutes,60);
+  assert.throws(()=>cmd('preview',{text:'固定',strategy:'fixed',autoLead:true}),/自动选首席/);
+  assert.throws(()=>preview({autoLead:'true'}),/自动选首席/);
+  const selected=preview({order:[c,a],autoLead:true});
+  assert.deepEqual(selected.order,[a,c]);
+  assert.deepEqual(selected.targets.map(row=>row.key),[a,c]);
+  assert.equal(calls.length,0);
+  cmd('send',{token:selected.token,acceptAuto:true});
+  for(const text of ['建议静默','同意静默','补充提示','提醒已完整\n【议】补充 | 夜航提示 | 已解决',
+      '这项已核实\n【议】支持 | 夜航提示 | 已解决']) {
+    calls.at(-1).finish(text);await step();
+  }
+  const end=cmd('status');
+  assert.ok(!end.active && !end.pending);
+  assert.equal(end.budget.used,5);
+  assert.equal(end.budget.counts[a],3);
+  assert.ok(!end.budget.counts[b]);
+  assert.match(end.phase,/已解决/);
+  assert.equal(end.budget.again.autoLead,true);
+  const more=cmd('preview',{strategy:'auto',continueId:end.budget.id,expectedUsed:5,extend:25});
+  assert.equal(more.calls,25);
+  assert.equal(more.budget.limit,30);
+  assert.equal(more.budget.perSeat,30);
+  assert.equal(more.budget.deadline,end.budget.deadline);
+  assert.throws(()=>cmd('send',{token:more.token,acceptAuto:true}),/续聊/);
+  assert.equal(preview({order:[a,c],autoLead:true}).order[0],c);
+  assert.equal(preview({order:[c,a],autoLead:true,quotes:[2]}).order[0],a);
+  assert.deepEqual(preview({order:[b,c],autoLead:true,quotes:[2]}).order,[b,c]);
+  assert.equal(preview({order:[a,c],limit:5,perSeat:2}).order[0],a);
+  assert.deepEqual(cmd('status').budget,end.budget);
+  assert.equal(calls.length,5);
+});
+
+test('自动选首席暂停后不让上一席自答，沿用旧时限、次数与每席限制',async t=>{
+  const {cmd,calls,items}=setup(t);
+  const [a,b]=items.map(identity);
+  const initial=cmd('preview',{text:'先看规则',strategy:'auto',limit:5,perSeat:3,roundMinutes:10});
+  cmd('send',{token:initial.token,acceptAuto:true});
+  cmd('pause');
+  calls[0].finish('暂时只给建议');await step();
+  const {budget}=cmd('status');
+  const after=cmd('preview',{strategy:'auto',autoLead:true,continueId:budget.id,order:[a,b]});
+  assert.equal(after.order[0],b);
+  assert.equal(after.budget.limit,5);
+  assert.equal(after.budget.perSeat,3);
+  assert.equal(after.budget.deadline,budget.deadline);
+  assert.equal(after.calls,4);
+  assert.equal(calls.length,1);
+  assert.deepEqual(cmd('status').budget,budget);
+});
+
 test('自动接话仅凭当次令牌和明确确认起步，先核对名单内所有原会话和队列',async t=>{
   const {cmd,items,calls,wire}=setup(t);
   const [a,b]=items.map(identity);
@@ -402,6 +611,7 @@ test('自动模式按身份在名单内接话，限定增量、单席与总数�
     assert.equal(identity(calls[i].item),key);
     assert.deepEqual(calls[i].included,[[1],[1,2],[3],[4]][i]);
     assert.match(calls[i].prompt,/自动接话/);
+    checkAutoPrompt(calls[i].prompt);
     calls[i].finish(['先发\n【建议下一席】2','介绍方案\n【议】提案 | 路线 | 待讨论',
       '采纳\n【议】依赖 #3 | 路线 | 待讨论','归纳'][i]);
     await step();
@@ -421,7 +631,7 @@ test('同桌自动接话连续三轮，留题与后续引用各改变一次选�
   choose(items);
   const [a,b,c]=items.map(identity);
   for(const [i,answers] of [
-    ['开场','夜航需要照明\n【留题】夜航 | 想讨论续航','同意'],
+    ['开场','夜航需要照明\n**留待讨论** 夜航 · 想讨论续航','同意'],
     ['新焦点\n【议】补充 | 夜航 | 待讨论','检查电量\n【议】提案 | 电量 | 待讨论',
       '用这个值算续航\n【议】依赖 #7 | 电量 | 待讨论'],
     ['重开\n【议】补充 | 电量 | 待讨论','实测后报告','记录']
@@ -519,7 +729,7 @@ test('自动接话遇到重复待拍板、后席变化、过长消息和不明�
     else calls[0].finish(cause==='length'?'长'.repeat(12000):'由你决定\n【议】提案 | 方向 | 待拍板');
     await step();
     if(cause==='decision') {
-      calls[1].finish('请决定\n【议】补充 | 方向 | 待拍板');await step();
+      calls[1].finish('请决定\n**补充 · 方向待拍板**');await step();
       assert.match(cmd('status').phase,/拍板/);
     }
     assert.equal(calls.length,cause==='decision'?2:1);
@@ -578,6 +788,7 @@ test('再聊从最后一席的新质疑开始，请被质疑者接话，缺原�
   }
   assert.equal(calls[2].item.id,items[2].id);
   assert.match(calls[2].prompt,/可直接认可/);
+  checkAutoPrompt(calls[2].prompt);
   const state=cmd('status');
   assert.match(state.phase,/首次发言/);
   const request=extendRound(state.budget);
@@ -589,7 +800,8 @@ test('再聊从最后一席的新质疑开始，请被质疑者接话，缺原�
   assert.match(calls[3].prompt,/回应刚才的质疑/);
   calls[3].finish('换成新图\n【议】修正 #4 | 附件 | 待讨论');await step();
   calls[4].finish('附件已核实');await step();
-  assert.match(calls[3].prompt,/本轮已用 4\/5 次 · 本次续聊已用 1\/2 次/);
+  checkAutoPrompt(calls[3].prompt);
+  assert.match(calls[3].prompt,/用户已确认续聊/);
   assert.match(cmd('status').phase,/本轮已用 5\/5 次 · 本次续聊已用 2\/2 次。已到本轮次数上限/);
   const following=extendRound(cmd('status').budget);
   db.prepare("UPDATE session_tables SET data=json_remove(data,'$.budget.again') WHERE peer=?").run(state.peer);
@@ -606,8 +818,8 @@ test('自动接话回应质疑后让未发言席参与，保留其后回应机�
   cmd('send',{token:p.token,acceptAuto:true});
   for(const [i,reply] of [
     '早班只停一站\n【议】提案 | 站点 | 待讨论',
-    '这样会漏掉北门\n【议】质疑 #2 | 站点 | 待讨论',
-    '加上北门\n【议】修正 #3 | 站点 | 待讨论',
+    '这样会漏掉北门\n**质疑 #2 · 站点待讨论**',
+    '加上北门\n**修正 #3 · 站点待讨论**',
     '需核对首班车时间','确定班次','整理接驳安排'
   ].entries()) {
     if(i<4) assert.equal(calls[i].item.id,items[[0,1,0,2][i]].id);
@@ -679,14 +891,16 @@ test('再聊重开仍按原名单续同一题，核对后才加次数，旧缺�
   assert.equal(cmd('status').active,false);
 });
 
-test('8 次预算在第 3 次收口，确认再聊 2 次后，两端同时显示 4/8 和 1/2',async t=>{
+test('8 次预算在第 3 次收口，确认再聊 2 次后，仅用户侧显示 4/8 和 1/2',async t=>{
   const {cmd,items,choose,calls,restart}=setup(t);
   items.push({...items[0],id:randomUUID()});
   choose(items);
   const start=cmd('preview',{strategy:'auto',text:'能否自动加预算？',limit:8,perSeat:3});
   cmd('send',{token:start.token,acceptAuto:true});
-  for(const reply of ['仅用户可以。\n【议】提案 | 预算 | 待讨论','同意。\n【议】支持 #2 | 预算 | 已解决',
-    '赞同原提案。\n【议】支持 #2 | 预算 | 已解决']) {
+  assert.match(calls[0].prompt,/\*\*动作 · 关键词状态\*\*/);
+  assert.doesNotMatch(calls[0].prompt,/【议】|【留题】/);
+  for(const reply of ['仅用户可以。\n**提案 · 预算待讨论**','同意。\n**支持 #2 · 预算已解决**',
+    '赞同原提案。\n**支持 #2 · 预算已解决**']) {
     calls.at(-1).finish(reply);await step();
   }
   const stopped=cmd('status');
@@ -704,8 +918,7 @@ test('8 次预算在第 3 次收口，确认再聊 2 次后，两端同时显示
   calls[3].finish('核验后维持原案。\n【议】支持 | 预算 | 已解决');await step();
   const done=cmd('status');
   assert.equal(calls.length,4);
-  assert.ok(calls[3].prompt.split('\n')[0].includes(usage));
-  assert.doesNotMatch(calls[3].prompt,/4\/5/);
+  checkAutoPrompt(calls[3].prompt);
   assert.ok(waiting.includes(usage));
   assert.ok(activity.includes(usage));
   assert.ok(done.phase.includes(usage));
@@ -740,8 +953,9 @@ test('再聊从提前收口继续，只放行首步，新收口信号仍可停�
   assert.equal(calls.length,5);
   assert.equal(cmd('status').active,false);
   assert.equal(cmd('status').budget.limit,24);
-  assert.match(calls[3].prompt,/本轮已用 4\/24 次 · 本次续聊已用 1\/2 次/);
-  assert.match(calls[4].prompt,/本轮已用 5\/24 次 · 本次续聊已用 2\/2 次/);
+  checkAutoPrompt(calls[3].prompt);
+  checkAutoPrompt(calls[4].prompt);
+  assert.match(calls[4].prompt,/本轮收尾】[\s\S]*答完本轮结束/);
   assert.match(cmd('status').phase,/本轮已用 5\/24 次 · 本次续聊已用 2\/2 次。已到本次确认的续聊次数/);
 });
 
@@ -908,8 +1122,8 @@ test('动态预览只核对本次一席，建议按发送时座次解释，不�
   assert.deepEqual(first.targets.map(x=>x.key),[a]);
   cmd('send',{token:first.token});
   assert.match(calls[0].prompt,/1=Codex 1、2=Antigravity App、3=Codex 2/);
-  assert.match(calls[0].prompt,/【建议下一席】/);
-  calls[0].finish('请第三席看看\n【建议下一席】3');await step();
+  assert.match(calls[0].prompt,/\*\*建议下一席 · N 号\*\*/);
+  calls[0].finish('请第三席看看\n**建议下一席 · 3 号**');await step();
   const {budget}=cmd('status');
   assert.equal(budget.paused.suggested,c);
   assert.deepEqual(budget.paused.order,[b,c,a]);
@@ -1105,8 +1319,8 @@ test('不改安排的暂停续议与连续讨论逐席同文、同序、同角�
     const turns=calls.slice(5);
     assert.equal(new Set(turns.map(call=>call.messageId)).size,turns.length);
     return turns.map(call=>{
-      assert(call.prompt.split('】')[0].endsWith(' · '+call.messageId));
-      return [call.kind,call.prompt.replace(call.messageId,'<本次投递编号>'),call.included];
+      assert(!call.prompt.includes(call.messageId));
+      return [call.kind,call.prompt,call.included];
     });
   }
   for(const history of ['all','recent','closing','current']) for(const quote of [null,2]) {
@@ -1190,7 +1404,7 @@ test('超过八条的缺口跨重启保留，选择最近八条并引用一条�
   assert.deepEqual(preview.targets[0].deferred,[1,3,4]);
   assert.deepEqual(preview.targets[0].materials.map(m=>m.number),[2,5,6,7,8,9,10,11,12,13]);
   cmd('send',{token:preview.token});
-  assert.match(calls[6].prompt,/#2 Codex：答0/);
+  assert.match(calls[6].prompt,/#2 Codex\n答0/);
   assert.equal(calls[6].prompt.match(/答0/g).length,1);
   calls[6].finish('我看过了');await step();
   restart();
@@ -1404,6 +1618,135 @@ test('崩溃重开只核对回执，不接着跑，不重复调用',async t=>{
   assert.equal(calls.length,1);
   assert.throws(()=>cmd('recover'),/没有待核对/);
 });
+test('旧版在首段压缩后绑定的 Codex 席位，升级后可核对原回执，不重复投递或换绑',async t=>{
+  const {items,cmd,choose,restart,calls}=setup(t);
+  const home=items[0].cwd,id=items[0].id,dir=path.join(home,'sessions');
+  fs.mkdirSync(dir);
+  const base=path.join(dir,'rollout-day-'+id);
+  const segment=()=>base+'_'+randomUUID()+'.jsonl',file=segment();
+  const content=(cwd=home)=>JSON.stringify({type:'session_meta',payload:{id,session_id:id,cwd}})+'\n';
+  fs.writeFileSync(base+'.jsonl.zst',zstdCompressSync(content()));
+  fs.writeFileSync(file,content());
+  const activate=target=>{
+    const db=new DatabaseSync(path.join(home,'state_5.sqlite'));
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY,archived INTEGER,rollout_path TEXT)');
+      db.prepare('INSERT OR REPLACE INTO threads VALUES (?,0,?)').run(id,target);
+    } finally {db.close();}
+  };
+  activate(file);
+  const index=()=>codexIndex(home,process.execPath)[0];
+  const current=index();
+  assert.equal(current.originFile,base+'.jsonl');
+  items[0]={...current,originFile:undefined};
+  const key=identity(items[0]),peer=choose(items).peer;
+  const token=cmd('members.preview',{action:'register',key,name:'原联系人'}).token;
+  const card=cmd('members.apply',{token,confirmed:true}).cards[0];
+  const p=cmd('preview',{text:'待核对样本',order:[key]});
+  cmd('send',{token:p.token,acceptQueue:true});
+  await step();
+  assert.equal(calls.length,1);
+  items[0]=current;
+  restart();
+  assert.equal(cmd('status').readOnly,false);
+  assert.ok(cmd('status').pending);
+  assert.deepEqual(cmd('members.list').cards,[card]);
+  assert.equal(cmd('status').peer,peer);
+  cmd('recover');
+  await step();
+  assert.ok(!cmd('status').pending);
+  const catalog=()=>cmd('list').items.filter(s=>s.id===id);
+  assert.deepEqual(catalog().map(s=>[s.key,s.label]),[[key,card.name]]);
+  const next=segment();
+  fs.writeFileSync(next,content());
+  activate(next);
+  items[0]=index();
+  assert.equal(catalog()[0].key,key);
+  fs.writeFileSync(file+'.zst',zstdCompressSync(content()));
+  fs.unlinkSync(file);
+  items[0]=index();
+  restart();
+  assert.equal(cmd('status').readOnly,false);
+  assert.equal(catalog()[0].key,key);
+  cmd('create',{title:'升级后新桌',seats:[key,identity(items[1])]});
+  assert.equal(cmd('members.list').seats[key].id,card.id);
+  fs.writeFileSync(next,content(dir));
+  items[0]=index();
+  restart();
+  assert.ok(cmd('status').readOnly);
+  fs.writeFileSync(next,content());
+  fs.unlinkSync(file+'.zst');
+  items[0]=index();
+  restart();
+  assert.ok(cmd('status').readOnly);
+  assert.equal(calls.length,1);
+});
+
+test('Codex 跨日切段并压缩首段后，通讯录、旧桌和新桌仍认同一人，旧投递不能跟着换段',t=>{
+  const {items,cmd,choose,restart,calls}=setup(t);
+  const home=items[0].cwd,id=items[0].id,dir=path.join(home,'sessions');
+  const log=(day,suffix='')=>path.join(dir,day,'rollout-'+day+'-'+id+suffix+'.jsonl');
+  const first=log('01'),second=log('02','_'+randomUUID()),third=log('03','_'+randomUUID());
+  const write=(file,cwd=home)=> {
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,JSON.stringify({type:'session_meta',payload:{id,session_id:id,cwd}})+'\n'+
+      JSON.stringify({type:'event_msg',payload:{type:'task_complete'}})+'\n');
+  };
+  const list=()=>codexIndex(home,process.execPath);
+  write(first);
+  items[0]=list()[0];
+  const key=identity(items[0]),peer=choose(items,'分段前').peer;
+  const {token}=cmd('members.preview',{action:'register',key,name:'老搭档'});
+  const card=cmd('members.apply',{token,confirmed:true}).cards[0];
+  const db=new DatabaseSync(path.join(home,'state_5.sqlite'));
+  try {
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY,archived INTEGER,rollout_path TEXT)');
+    write(second);
+    db.prepare('INSERT INTO threads VALUES (?,0,?)').run(id,second);
+    fs.writeFileSync(first+'.zst',zstdCompressSync(fs.readFileSync(first)));
+    assert.equal(identity(list()[0]),key); // Both names can exist during compression.
+    fs.unlinkSync(first);
+    const [current]=list();
+    assert.equal(current.problem,undefined);
+    assert.equal(current.file,second);
+    assert.equal(current.originFile,first);
+    assert.equal(identity(current),key);
+    pinCodex(current);
+    write(third);
+    db.prepare('UPDATE threads SET rollout_path=?').run(third);
+    assert.throws(()=>pinCodex(current),/分段/);
+    fs.writeFileSync(second+'.zst',zstdCompressSync(fs.readFileSync(second)));
+    fs.unlinkSync(second);
+    assert.equal(list().length,1);
+    items[0]=list()[0];
+    assert.equal(items[0].file,third);
+    assert.equal(identity(items[0]),key);
+    restart();
+    assert.equal(cmd('status').peer,peer);
+    const checkBinding=()=>{
+      const book=cmd('members.list');
+      assert.deepEqual(book.cards,[card]);
+      assert.equal(book.seats[key].id,card.id);
+      assert.equal(cmd('list').items.find(x=>x.key===key)?.label,card.name);
+    };
+    checkBinding();
+    choose(items,'分段后');
+    checkBinding();
+    assert.equal(calls.length,0);
+    write(third,dir);
+    assert.notEqual(identity(list()[0]),key);
+    write(third);
+    const other=log('04')+'.zst';
+    fs.mkdirSync(path.dirname(other));
+    fs.copyFileSync(first+'.zst',other);
+    assert.match(list()[0].problem,/分段/);
+    fs.unlinkSync(other);
+    fs.writeFileSync(first+'.zst','not an archive');
+    assert.match(list()[0].problem,/分段/);
+    fs.unlinkSync(third);
+    assert.deepEqual(list(),[]);
+  } finally {db.close();}
+});
 test('Codex 只取官方索引指向的分段，保持旧桌身份，切段后旧预览失效',t=>{
   const home=temp(t),dir=path.join(home,'sessions'),id=randomUUID(),cwd=home;
   fs.mkdirSync(dir);
@@ -1433,6 +1776,102 @@ test('Codex 只取官方索引指向的分段，保持旧桌身份，切段后�
     assert.throws(()=>pinCodex(current),/分段/);
     assert.match(list()[0].problem,/分段/);
   } finally {db.close();}
+});
+function codexWal(t,source='state_5.sqlite') {
+  const home=temp(t),id=randomUUID(),dir=path.join(home,'sessions'),state=path.join(home,source);
+  fs.mkdirSync(dir);
+  const base=path.join(dir,'rollout-test-'+id);
+  const segment=()=>base+'_'+randomUUID()+'.jsonl',first=segment(),second=segment();
+  for(const file of [base+'.jsonl',first,second]) fs.writeFileSync(file,
+    JSON.stringify({type:'session_meta',payload:{id,cwd:home}})+'\n'+
+    JSON.stringify({type:'event_msg',payload:{type:'task_complete'}})+'\n');
+  const db=new DatabaseSync(state);
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;'+
+    'CREATE TABLE threads(id TEXT PRIMARY KEY,archived INTEGER,rollout_path TEXT); PRAGMA wal_checkpoint(TRUNCATE)');
+  db.prepare('INSERT INTO threads VALUES (?,0,?)').run(id,first);
+  const index=()=>codexIndex(home,process.execPath)[0];
+  return {home,state,db,index,first,second};
+}
+test('Codex WAL · 新登记的分段未写回主库时可识别，不触发检查点',t=>{
+  const {db,state,index,first}=codexWal(t);
+  try {
+    const main=fs.readFileSync(state),wal=fs.readFileSync(state+'-wal');
+    assert.ok(wal.length);
+    const item=index();
+    assert.equal(item.problem,undefined);
+    assert.equal(item.file,first);
+    pinCodex(item);
+    assert.deepEqual(fs.readFileSync(state),main);
+    assert.deepEqual(fs.readFileSync(state+'-wal'),wal);
+  } finally {db.close();}
+});
+test('Codex WAL · 切段只看已提交的版本，旧读者保留原快照，归档后旧席失效',t=>{
+  const {db,state,index,first,second}=codexWal(t);
+  const reader=new DatabaseSync(state,{readOnly:true});
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const original=index(),switchTo=db.prepare('UPDATE threads SET rollout_path=?');
+    reader.exec('BEGIN');
+    const snapshot=()=>reader.prepare('SELECT rollout_path FROM threads WHERE archived=0').get()?.rollout_path;
+    assert.equal(snapshot(),first);
+    db.exec('BEGIN IMMEDIATE');
+    switchTo.run(second);
+    assert.equal(index().file,first);
+    pinCodex(original);
+    db.exec('ROLLBACK');
+    assert.equal(index().file,first);
+    switchTo.run(second);
+    assert.throws(()=>pinCodex(original),/分段/);
+    const current=index();
+    assert.equal(current.file,second);
+    assert.equal(identity(current),identity(original));
+    pinCodex(current);
+    db.exec('UPDATE threads SET archived=1');
+    assert.ok(index().problem);
+    assert.throws(()=>pinCodex(current));
+    assert.equal(snapshot(),first);
+    reader.exec('COMMIT');
+    assert.equal(snapshot(),undefined);
+  } finally {reader.close();db.close();}
+});
+test('Codex WAL · 缺少共享内存文件时不认主库的旧登记，也不创建文件',t=>{
+  const {db,home,state,index}=codexWal(t,'source.sqlite');
+  const target=path.join(home,'state_5.sqlite');
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE); UPDATE threads SET archived=1');
+    // Copy the quiescent pair. Never remove an active writer's shared memory.
+    for(const suffix of ['','-wal']) fs.copyFileSync(state+suffix,target+suffix);
+  } finally {db.close();}
+  const wal=fs.readFileSync(target+'-wal');
+  assert.ok(wal.length);
+  assert.ok(index().problem);
+  assert.equal(fs.existsSync(target+'-shm'),false);
+  assert.deepEqual(fs.readFileSync(target+'-wal'),wal);
+});
+test('Codex WAL · 干净关闭后仍能核对分段，不遗留日志或共享内存文件',t=>{
+  const {db,state,index,first}=codexWal(t);
+  db.close();
+  const sidecars=()=>['-wal','-shm'].filter(s=>fs.existsSync(state+s));
+  assert.deepEqual(sidecars(),[]);
+  const current=index();
+  assert.equal(current.file,first);
+  pinCodex(current);
+  assert.deepEqual(sidecars(),[]);
+});
+test('Codex 回滚日志 · PERSIST 保留日志时只读核对，不读取未提交的分段',t=>{
+  const {db,state,index,first,second}=codexWal(t);
+  try {
+    db.exec('PRAGMA journal_mode=PERSIST; BEGIN IMMEDIATE');
+    db.prepare('UPDATE threads SET rollout_path=?').run(second);
+    assert.equal(index().file,first);
+    db.exec('COMMIT');
+  } finally {db.close();}
+  const log=fs.readFileSync(state+'-journal');
+  assert.ok(log.length);
+  const item=index();
+  assert.equal(item.file,second);
+  pinCodex(item);
+  assert.deepEqual(fs.readFileSync(state+'-journal'),log);
 });
 test('Codex 失败区分退出阶段，不回显原始日志或误报未登录',()=>{
   const msg=codexFailure('thread is locked password=private-value',1,false,false,false);
@@ -1493,6 +1932,52 @@ function liveCodexLog(t) {
   };
   return {pin,row,context,event,previous,start:event('task_started'),end:event('task_complete')};
 }
+test('Codex 原生历史替换后可基于保留的末轮重新预览，旧回执不可复用',t=>{
+  const home=temp(t),id=randomUUID(),file=path.join(home,'rollout-'+id+'.jsonl');
+  const item={file,id,cwd:home},prompt='分工测试';
+  const line=(type,payload)=>JSON.stringify({type,payload})+'\n';
+  const turn=(key,answer)=>line('event_msg',{type:'task_started',turn_id:key})+
+    line('turn_context',{turn_id:key,cwd:home,model:key})+
+    line('event_msg',{type:'user_message',message:prompt})+
+    line('event_msg',{type:'task_complete',turn_id:key,last_agent_message:answer});
+  const kept=line('session_meta',{id,cwd:home})+turn('a','保留');
+  fs.writeFileSync(file,kept+turn('b','撤回'));
+  const old=pinCodex(item);
+  assert.equal(old.model,'b');
+  fs.writeFileSync(file,kept);
+  assert.throws(()=>codexReceipt(item,old,prompt),/撤回/);
+  const fresh=pinCodex(item);
+  assert.equal(fresh.model,'a');
+  fs.appendFileSync(file,turn('c','本次'));
+  assert.equal(codexReceipt(item,fresh,prompt,false,'c',{sealing:true}),'本次');
+  assert.throws(()=>codexReceipt(item,old,prompt),/撤回/);
+  for(const type of ['thread_rolled_back','thread_reverted']) {
+    const marker=line('event_msg',{type,num_turns:1});
+    fs.writeFileSync(file,kept+turn('c','本次')+marker);
+    assert.throws(()=>codexReceipt(item,fresh,prompt),/撤回/);
+    assert.throws(()=>codexReceipt(item,fresh,prompt,false,'c',{sealing:true}),/撤回/);
+    assert.throws(()=>pinCodex(item),/撤回/);
+    fs.appendFileSync(file,turn('d','重新建立上下文'));
+    assert.equal(pinCodex(item).model,'d');
+    const direct=line('event_msg',{type:'task_started',turn_id:'e',turn_attribution:{turn_trigger:'composer'}})+
+      line('event_msg',{type:'user_message',message:prompt});
+    fs.writeFileSync(file,kept+direct);
+    assert.equal(directCodexTurn(item),'e');
+    fs.appendFileSync(file,marker);
+    assert.equal(directCodexTurn(item),undefined);
+    assert.throws(()=>codexHookTurn({item,pin:fresh,prompt}),/撤回/);
+    fs.writeFileSync(file,kept+marker+turn('c','本次'));
+    assert.throws(()=>codexReceipt(item,fresh,prompt),/撤回/);
+  }
+});
+
+test('Codex 撤回标记不能让原进程借用已撤回轮次的模型和权限',t=>{
+  const {pin,row,context,start,end}=liveCodexLog(t);
+  const back=row('event_msg',{type:'thread_rolled_back',num_turns:1});
+  assert.throws(()=>pin(start+context()+end+back),/撤回/);
+  assert.equal(pin(back+start+context()+end).model,'model-b');
+});
+
 test('原进程上轮超过 1 MiB，跨块读取同轮模型和权限，支持长单行和中文边界',t=>{
   const {pin,row,context,start,end}=liveCodexLog(t);
   const expected=pin(start+context()+end);
@@ -1626,7 +2111,7 @@ test('排队和接收不推进发言，停止后可跨重启核对，其他桌�
   queue();
   const [job]=calls,queueId=randomUUID(),turn=randomUUID();
   assert.equal(job.route,'queue');
-  assert(job.prompt.includes(job.messageId));
+  assert(!job.prompt.includes(job.messageId));
   job.activity('已排队',{queueId});
   assert.equal(cmd('status').posts.length,1);
   assert.equal(calls.length,1);
@@ -1696,6 +2181,10 @@ test('核对队列来源、完整输入、会话、轮次和工作区，拒绝�
     begin+context+user+user+end,begin+context+user+end.replace(turn,randomUUID()),
     begin+row({turn_id:turn,cwd:dir},'turn_context')+user+end]) assert.throws(()=>read(bad),/Codex/);
   assert.throws(()=>read(complete,randomUUID()),/轮次/);
+  const failure=code=>row({type:'error',turn_id:turn,codex_error_info:code,message:'quota_exhausted'});
+  assert.throws(()=>read(begin+context+user+failure('usage_limit_exceeded')),e=>e.code==='usage_limit_reached');
+  assert.throws(()=>read(begin+context+user+failure('rate_limit')),e=>e.code!=='usage_limit_reached');
+  assert.throws(()=>read(begin+context+user+user+failure('usage_limit_exceeded')),e=>e.code!=='usage_limit_reached');
   assert.equal(read(complete),'答复');
 });
 test('超出原会话输入上限时停止，不截掉增量或静默推进游标',async t=>{

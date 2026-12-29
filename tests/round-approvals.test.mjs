@@ -48,9 +48,9 @@ function desk(t) {
       calls.push(c);
       return new Promise((resolve,reject)=>{
         signal.addEventListener('abort',()=>reject(Error('已停止')),{once:true});
-        c.finish=()=>{
-          if(job.route==='queue') fs.appendFileSync(job.item.file,line({type:'task_complete',turn_id:c.turn,last_agent_message:'已答复'}));
-          deliver('已答复');resolve();
+        c.finish=(answer='已答复')=>{
+          if(job.route==='queue') fs.appendFileSync(job.item.file,line({type:'task_complete',turn_id:c.turn,last_agent_message:answer}));
+          deliver(answer);resolve();
         };
       });
     }};
@@ -89,6 +89,54 @@ function desk(t) {
   return {restart,hook,wire,items,calls,cmd,start,preview,send,cards,pending,submit,permission,offer};
 }
 
+test('10 计划自动派发时两席的原生审批与成果验收逐项独立，过期卡不能串桌或恢复',async t=>{
+  const d=desk(t),keys=d.items.slice(0,2).map(identity);
+  const view=()=>d.cmd('coop.view');
+  const act=(name,fields={})=>d.cmd('coop.'+name,{stamp:view().stamp,confirmed:true,...fields});
+  const spec={goal:'验收本地提醒',scope:'仅隔离样本',leader:keys[0],total:4,minutes:0,
+    members:d.items.map(identity).map((key,i)=>({key,cap:i<2?2:0,bias:'正常'})),
+    steps:keys.map((to,i)=>({no:i+1,to,goal:'独立核对 '+(i+1),scope:'仅本项',acceptance:'说明结果',
+      locked:true,gate:i===0,after:[],edit:'',repo:'',review:true}))};
+  act('approve',{token:act('preview',{spec}).token});
+  const start=act('runPreview',{parallel:true,organize:false});
+  assert.equal(d.calls.length,0);
+  assert.equal(start.detail.split('圆桌审批').length-1,2);
+  act('start',{token:start.token});
+  await until(()=>d.calls.length===2);
+  const [a,b]=keys.map(key=>d.calls.find(x=>identity(x.job.item)===key));
+  const first=d.permission(a,'Get-Item private-codex'),second=d.offer(b);
+  await until(()=>d.cards().length===2);
+  const [ca,cb]=[a,b].map(c=>d.cards().find(card=>card.messageId===c.job.messageId));
+  const inbox=()=>d.cmd('recent',{forInbox:true})[0];
+  assert.equal(view().info.used,2);
+  assert.equal(inbox().coordinating,true);
+  assert.deepEqual(inbox().issues.map(i=>i.ticket).sort(),[ca.ticket,cb.ticket].sort());
+  assert.doesNotMatch(JSON.stringify(inbox())+d.pending(),/private-codex|private-approval/);
+  assert.throws(()=>d.submit(ca,{approvalId:cb.id}),/审批/);
+  assert.throws(()=>d.submit(cb,{peer:randomUUID()}));
+  d.submit(cb,{choice:'deny'});
+  assert.equal(await second,'deny');
+  b.finish('【阻塞】原生操作被拒绝');
+  await tick();
+  assert.deepEqual(d.cards(),[ca]);
+  d.submit(ca);
+  assert.equal((await first).hookSpecificOutput.decision.behavior,'allow');
+  assert.throws(()=>d.submit(cb),/审批/);
+  a.finish('【交付】'+a.job.work.coord.id+' v1 | 微光 | 已核实 | 无');
+  await until(()=>!view().info.live);
+  assert.equal(view().info.waiting,2);
+  assert.equal(view().rows[1].blocked,'原生操作被拒绝');
+  assert.equal(inbox().issues.filter(i=>i.kind==='cooperation').length,2);
+  assert.ok(!inbox().issues.some(i=>i.kind==='approval'));
+  assert.ok(!view().outcome);
+  d.restart();
+  assert.equal(d.cards().length,0);
+  assert.throws(()=>d.submit(ca),/审批/);
+  assert.equal(view().info.waiting,2);
+  assert.equal(view().info.used,2);
+  assert.equal(d.calls.length,2);
+});
+
 test('文件卡定位只认本桌本任务且不能夹带选择，命令审批与定位不能互换',async t=>{
   const d=desk(t), c=await d.start(1);
   const filePath=path.join(c.job.item.cwd,'sample.txt');
@@ -98,6 +146,10 @@ test('文件卡定位只认本桌本任务且不能夹带选择，命令审批�
   const [summary]=d.cmd('recent');
   assert.deepEqual(summary.issues,[{kind:'approval',label:'等待审批',number:card.inputNumber}]);
   for(const value of [card.messageId,card.id,filePath]) assert(!JSON.stringify(summary).includes(value));
+  const overview=()=>d.cmd('recent',{forInbox:true})[0].issues;
+  assert.match(card.ticket,/^[a-f0-9]{64}$/);
+  assert.equal(overview()[0].ticket,card.ticket);
+  for(const value of [card.messageId,card.id,filePath]) assert(!JSON.stringify(overview()).includes(value));
   assert.ok(card.nativeOnly && card.canLocate);
   const args={messageId:card.messageId,approvalId:card.id,confirmed:true};
   const locate=opts=>d.cmd('approvalLocate',{...args,...opts});
@@ -112,6 +164,8 @@ test('文件卡定位只认本桌本任务且不能夹带选择，命令审批�
   assert.ok(!d.pending().includes('sample.txt'));
   const answer=d.offer(c);
   const [command]=d.cards();
+  assert.notEqual(overview()[0].ticket,card.ticket);
+  assert.equal(overview()[0].ticket,command.ticket);
   assert.throws(()=>locate({approvalId:command.id}));
   d.submit(command,{choice:'deny'});
   assert.equal(await answer,'deny');
@@ -219,6 +273,7 @@ test('双席同时待批，核验轮次，跨任务、旧卡和未确认均不�
   assert.equal(second.label,'Antigravity App 1');
   assert.equal(first.command,'Get-Item private-codex');
   assert.equal(second.inputNumber,2);
+  assert.deepEqual(d.cmd('recent',{forInbox:true})[0].issues.map(i=>i.ticket),[first.ticket,second.ticket]);
   assert.doesNotMatch(d.pending()+JSON.stringify(d.cmd('work'))+JSON.stringify(d.cmd('minutes')),/private-|run_command/);
   for(const patch of [{peer:'wrong'},{messageId:second.messageId},{approvalId:second.id},{confirmed:false},{choice:'always'}])
     assert.throws(()=>d.submit(first,patch),/审批/);

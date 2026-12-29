@@ -11,6 +11,20 @@ const sensitive=(s,edit)=>edit?.token && s.includes(edit.token) ||
 
 // A navigation request has no decision capability. Never copy the native
 // tool arguments, file contents, paths containing secrets or rejected commands.
+function locateReason(code) {
+  switch(code) {
+    case 'hidden': return '反重力窗口已最小化，或审批控件未完整显示。';
+    case 'window': return '未找到唯一的反重力主窗口。';
+    case 'route': return '未能确认反重力当前显示的是本席会话。';
+    case 'busy': return '另一项审批正在核对反重力窗口。';
+    case 'options': return '原窗口的审批选项与本次命令未能完整匹配。';
+    case 'panel': case 'edit': return '未能核实审批选项、输入框与提交按钮属于同一张卡。';
+    case 'edited': return '原审批的选项或输入已有变化，或提交按钮不可用。';
+    case 'changed': case 'unstable': return '核对期间反重力窗口或审批卡发生了变化。';
+    case 'uia': case 'probe': return '未能读取或核实反重力原生审批控件。';
+    default: return '未能核实完整命令、工作目录或权限范围。';
+  }
+}
 function nativeDisplay(input,job,edit) {
   const {tool,filePath}=input,cwd=job.item.cwd;
   if(job.item.harness!=='agy' || !plain(cwd,1024) || !path.isAbsolute(cwd) || sensitive(cwd,edit)) return;
@@ -18,8 +32,9 @@ function nativeDisplay(input,job,edit) {
   if(['read_file','view_file','write_file','edit_file'].includes(tool) &&
       plain(filePath,1024) && path.isAbsolute(filePath) && !sensitive(filePath,edit))
     return {...row,tool,filePath,command:''};
-  return {...row,tool:'native_tool',command:tool==='run_command'?
-    '反重力命令需要在原窗口核对完整内容和权限。':'请在反重力原窗口核对操作内容和权限范围。'};
+  if(tool==='run_command') return {...row,tool:'native_tool',command:locateReason(input.reviewCode),
+    ...(input.escalated===true?{escalated:true}:{})};
+  return {...row,tool:'native_tool',command:'请在反重力原窗口核对操作内容和权限范围。'};
 }
 
 // Approval is an ephemeral desktop interaction. Only the exact credential
@@ -37,7 +52,7 @@ function display(input,job,edit) {
   }
   if(sensitive(shown,edit) || sensitive(cwd,edit)) return;
   return {tool,command:shown,cwd,reason:plain(reason,512) && !sensitive(reason,edit)?reason:undefined,
-    ...(tool==='Bash' && input.escalated===true?{escalated:true}:{})};
+    ...(input.escalated===true?{escalated:true}:{})};
 }
 
 // Preserve the original shared budget for work inside a paused discussion.

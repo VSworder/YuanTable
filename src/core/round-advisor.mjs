@@ -12,6 +12,50 @@ const status=/^(待讨论|待核验|待解|缺实证|待拍板|已解决|-)$/;
 const anchor=s=>s && s.length<=48 && !/[\s,，、|｜【】]/u.test(s);
 const attacks=e=>e.action==='质疑'||e.action==='证伪';
 
+// Only explicit Markdown footers are signals. Ordinary sentences, headings,
+// quotes and keywords in the body must never be interpreted as votes.
+function signalLine(line) {
+  const old=header.exec(line);
+  if(old) return [old[1],line.slice(old[0].length).trim()];
+  if(!line.startsWith('**') || line.length>256 || /[|｜\p{Cc}\p{Cf}]/u.test(line)) return;
+  const next=/^\*\*建议下一席\s*·\s*([1-9]\d*)\s*号\*\*$/u.exec(line);
+  if(next) return ['建议下一席',next[1]];
+  const later=/^\*\*留待讨论\*\*\s+(.+)$/u.exec(line);
+  if(later) {
+    const at=later[1].indexOf('·');
+    // Without a separate keyword only an unambiguous topic can be reused.
+    return ['留题',at<0?null:later[1].slice(0,at)+'|'+later[1].slice(at+1)];
+  }
+  const vote=/^\*\*([^*·]+?)\s*·\s*([^*·]+?)(待讨论|待核验|待解|缺实证|待拍板|已解决)\*\*$/u.exec(line);
+  if(vote && action.test(vote[1]) && vote[2].trim()) return ['议',vote[1]+'|'+vote[2]+'|'+vote[3]];
+}
+
+export function discussionTail(text) {
+  const lines=text.trimEnd().split(/\r?\n/);
+  const fields=new Map();
+  let end=lines.length;
+  while(end) {
+    const line=lines[end-1].trimEnd();
+    if(!line) {end--;continue;}
+    const signal=signalLine(line);
+    if(!signal) break;
+    const [key,value]=signal;
+    fields.set(key,fields.has(key)||line.length>256?'':value);
+    end--;
+  }
+  if(!fields.size) return {body:text,fields};
+  // A truncated reply may end in an example without its closing fence.
+  let fence;
+  for(let i=0;i<end;i++) {
+    const mark=/^\s*(`{3,}|~{3,})/.exec(lines[i])?.[1];
+    if(!mark) continue;
+    if(!fence) fence=mark;
+    else if(mark.startsWith(fence) && lines[i].trim()===mark) fence=null;
+  }
+  if(fence) return {body:text,fields:new Map()};
+  return {body:lines.slice(0,end).join('\n'),fields};
+}
+
 function pairs(text) {
   const chars=Array.from(text.slice(0,4096).toLowerCase().replace(/\s/gu,''));
   const set=new Set();
@@ -27,19 +71,9 @@ export function publicEvents() {
   return ({id,author,text},{seen,roster,incomplete=false}={})=>{
     const e={id,author,text,action:null,refs:[],anchors:[],status:null,reservation:null,
       suggest:null,invalid:0,novelty:0};
-    const lines=text.trimEnd().split(/\r?\n/);
-    const fields=new Map();
-    if(author!=='user') {
-      while(lines.length) {
-        const m=header.exec(lines.at(-1));
-        if(!m) break;
-        const line=lines.pop();
-        const key=m[1];
-        if(fields.has(key)||line.length>256) fields.set(key,'');
-        else fields.set(key,line.slice(m[0].length).trim());
-      }
-    }
+    const {body,fields}=author==='user'?{body:text,fields:new Map()}:discussionTail(text);
     for(const [key,value] of fields) {
+      if(value===null) continue;
       const parts=value.split(/[|｜]/u).map(x=>x.trim());
       if(key==='建议下一席') {
         // A saved table's roster may have changed. Only accept the original
@@ -72,7 +106,8 @@ export function publicEvents() {
         Object.assign(e,{action:m[1],refs,anchors:[...new Set(anchors)],status:parts[2]==='-'?null:parts[2]});
       }
     }
-    const words=pairs(lines.join('\n'));
+    if(fields.get('留题')===null && e.anchors.length===1) e.reservation=e.anchors[0];
+    const words=pairs(body);
     let added=0;
     for(const x of words) if(!recent.some(set=>set.has(x))) added++;
     e.novelty=words.size?added/words.size:0;

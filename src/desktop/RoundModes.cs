@@ -8,7 +8,7 @@ namespace YuanTable;
 public partial class RoundView
 {
     private string mode="topic";
-    private bool workPreview,taskPreview,nativeReviewPreview;
+    private bool workPreview,taskPreview,nativeReviewPreview,cooperationTask;
     // Execution has no order of its own. Remember whether the previous
     // discussion used its default before hiding it behind the workbench.
     private readonly Dictionary<string,bool> defaultBeforeExecution=new();
@@ -37,13 +37,14 @@ public partial class RoundView
         SendBar.Visibility=Shown(!compose);
         Draft.Visibility=execute?Visibility.Collapsed:Visibility.Visible;
         if(execute) {
-            Sub.Text=dispatchPaused?"派发已暂停，仍可下达指令或核对回执":"聊天不改变任务，指令和派任务都需先核对";
+            Sub.Text=dispatchPaused?"派发已暂停，仍可下达指令或核对回执":
+                planSummary!=null?"进度看「协作计划」，调整用「指令」":"单次用「派任务」，分步用「协作计划」";
             EmptyHeading.Text="执行中也能聊天";
-            EmptyNote.Text="切到「派任务」指定负责人或先协商分工。已有任务要调整时，切到「指令」。";
+            EmptyNote.Text="聊天不改变任务。要交付文件、返修或跨仓回传，打开「协作请求」。";
         } else if(present) {
             EmptyHeading.Text=mode=="chat"?"从一句话开始":"这张桌还没有议题";
             EmptyNote.Text=mode=="chat"?"想深入讨论时，引用发言再切到「议题」":
-                Automatic?"在发言设置里选参与者，第一席先发，确认后自动接话":
+                Automatic?"写下问题即可，圆桌会从参与者中选择开场和接话成员":
                 PauseEach.IsChecked==true?"先听一席的意见，再决定谁来接话":"按顺序发言，想只问一位就点「点名」";
         }
     }
@@ -55,7 +56,7 @@ public partial class RoundView
     private async Task ChangeModeAsync(string nextMode)
     {
         if(mode==nextMode) return;
-        if(nextMode=="execute") settingsOpen=true;
+        if(nextMode=="execute") { settingsOpen=true; bulletinOpen=false; }
         bool standard=mode=="execute" && defaultBeforeExecution.TryGetValue(peer!,out var saved)
             ?saved:UsesDefaultOrder();
         var state=await Request(new {op="round.mode",peer,mode=nextMode});
@@ -103,7 +104,8 @@ public partial class RoundView
         });
     }
 
-    internal static object WorkPreviewCommand(string? peer,object work,string? editMode,string? targetRepo,bool nativeReview=false)
+    internal static object WorkPreviewCommand(string? peer,object work,string? editMode,string? targetRepo,bool nativeReview=false,
+        MeetingScope? meeting=null,bool useSaved=false)
     {
         var command=new Dictionary<string,object?> {["op"]="round.preview",["peer"]=peer,["work"]=work};
         if(editMode!=null) {
@@ -111,6 +113,8 @@ public partial class RoundView
             if(targetRepo!=null) command["targetRepo"]=targetRepo;
         }
         if(nativeReview) command["nativeReview"]=true;
+        if(useSaved && meeting==null) command["useSaved"]=true;
+        if(meeting!=null) command["meeting"]=new {seats=meeting.Seats,limit=meeting.Limit,wake=meeting.Wake};
         return command;
     }
 
@@ -129,10 +133,10 @@ public partial class RoundView
     }
 
     private async Task PreviewWork(object work,string? editMode=null,string? targetRepo=null,bool nativeReview=false,
-        bool proposedBySeat=false)
+        bool proposedBySeat=false,MeetingScope? meeting=null,bool useSaved=true)
     {
         if(dispatchPaused) throw new InvalidOperationException("本桌派发已暂停，请恢复后再预览。");
-        object command=WorkPreviewCommand(peer,work,editMode,targetRepo,nativeReview);
+        object command=WorkPreviewCommand(peer,work,editMode,targetRepo,nativeReview,meeting,useSaved);
         var data=await client!.SendAsync(command);
         var target=data.GetProperty("targets").EnumerateArray().Single();
         var key=target.GetProperty("key").GetString();
@@ -167,7 +171,31 @@ public partial class RoundView
             _=>throw new InvalidOperationException("未识别的投递方式。")
         };
         var details=new StringBuilder();
-        details.AppendLine($"「{deskTitle}」　仅发给 {seat.Label}　·　1 次调用").AppendLine();
+        var canMeet=kind=="task" && !request.TryGetProperty("wakeId",out _) && route!="exec" &&
+            data.TryGetProperty("canMeet",out var capable) && capable.GetBoolean();
+        var hasMeeting=data.TryGetProperty("meeting",out var grant);
+        bool saved=data.TryGetProperty("savedMeeting",out var applied) && applied.GetBoolean();
+        if(saved) {
+            if(!useSaved || meeting!=null || !hasMeeting || grant.GetProperty("wake").GetBoolean())
+                throw new InvalidOperationException("本桌短会范围已变，请重新预览。");
+            meeting=new MeetingScope(grant.GetProperty("targets").EnumerateArray().Select(x=>x.GetProperty("key").GetString()!).ToArray(),
+                grant.GetProperty("limit").GetInt32(),false);
+        }
+        if(hasMeeting!=(meeting!=null) || meeting!=null && !canMeet)
+            throw new InvalidOperationException("短会范围无法核对，请重新预览。");
+        bool meetingQueue=false;
+        if(meeting!=null) {
+            var result=DescribeMeeting(grant,chosen,seat.Key,meeting,false);
+            meetingQueue=result.Queue;
+            details.AppendLine($"「{deskTitle}」　任务给 {seat.Label} 1 次 ＋ 短会最多 {result.Calls} 次，合计最多 {result.Calls+1} 次。");
+            if(seat.Harness=="codex")
+                details.AppendLine(data.TryGetProperty("hookTrustNote",out var trust) && trust.GetString() is {Length:>0} trustNote
+                    ?trustNote:"注意 · 核心未返回 Codex 钩子信任状态，请先核对程序版本及 /hooks。");
+            details.AppendLine().AppendLine(saved?"【沿用本桌短会设置，可仅本次关闭】":"【本次短会授权】").AppendLine(result.Text);
+        } else details.AppendLine($"「{deskTitle}」　仅发给 {seat.Label}　·　1 次调用").AppendLine();
+        if(data.TryGetProperty("skippedMeeting",out var skipped)) details.AppendLine(skipped.GetString());
+        if(data.TryGetProperty("cooperationNote",out var planNote)) details.AppendLine(planNote.GetString());
+        else if(request.TryGetProperty("projectId",out _)) throw new InvalidOperationException("无法核对协作预算，请重新打开计划。");
         details.AppendLine("【接收会话与工作区】");
         if(policy==null) details.AppendLine(seat.Detail.TrimEnd());
         else details.AppendLine($"{seat.Engine}　{seat.Title}").AppendLine(seat.Id).AppendLine(repository)
@@ -200,11 +228,14 @@ public partial class RoundView
         workPreview=true;
         nativeReviewPreview=nativeReview;
         taskPreview=kind=="task";
-        acceptQueue=route=="queue";
+        cooperationTask=request.TryGetProperty("projectId",out _);
+        acceptQueue=route=="queue" || meetingQueue;
         token=data.GetProperty("token").GetString();
         skip=null;
-        ReviewTitle.Text="核对"+label+"　·　"+seat.Label;
+        ReviewTitle.Text="核对"+label+"　·　"+seat.Label+(meeting==null?"":"　＋　短会授权");
         Details.Text=details.ToString();
-        ShowReview((acceptQueue?"同意原权限排队并":"确认")+label,true);
+        ShowReview((acceptQueue?"同意原权限排队并":"确认")+(meeting==null?label:"派发含短会的任务"),true);
+        if(canMeet) OfferMeeting(seat,meeting,scope=>PreviewWork(work,editMode,targetRepo,nativeReview,proposedBySeat,scope,false));
+        if(meeting!=null) meetingToken=token;
     }
 }

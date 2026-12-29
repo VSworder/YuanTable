@@ -2,6 +2,8 @@
 // The hook process cannot configure hooks or confer trust on itself.
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { CommandError, check } from './errors.mjs';
@@ -166,6 +168,7 @@ function plan(id,options,info) {
   const config=parse(before);
   const command=hookCommand(id,config,node,script);
   const {installed,guarded,approval}=edit(id,config,command);
+  if(installed && id==='codex') Object.defineProperty(info,'command',{value:command});
   info.installed=installed;
   directory(base);
   directory(path.dirname(script));
@@ -203,6 +206,94 @@ export function inspectHooks(id,options) {
   catch(e) { info.problem=e instanceof CommandError?e.message:io; }
   return info;
 }
+
+// Ask a fresh local Codex process about configuration, never start/resume a
+// thread. No task, meeting, native session id or CLI credential goes over RPC.
+function listHooks(exe,cwd,env,launch,timeout) {
+  return new Promise(resolve=>{
+    const child=launch(exe,['app-server','--stdio','-c','analytics.enabled=false'],
+      {cwd,env,windowsHide:true,stdio:['pipe','pipe','ignore']});
+    const decoder=new StringDecoder('utf8');
+    let buffer='',size=0,initialized=false,done=false;
+    const timer=setTimeout(()=>finish(),timeout);
+    function finish(result) {
+      if(done) return;
+      done=true;
+      clearTimeout(timer);
+      child.stdin.end();
+      setTimeout(()=>{
+        if(child.exitCode===null && child.signalCode===null) child.kill();
+      },350).unref();
+      resolve(result);
+    }
+    const send=msg=>child.stdin.write(JSON.stringify({jsonrpc:'2.0',...msg})+'\n');
+    child.once('error',()=>finish());
+    child.once('close',()=>finish());
+    child.stdin.on('error',()=>finish());
+    child.stdout.on('error',()=>finish());
+    child.stdout.on('data',chunk=>{
+      if(done) return;
+      size+=chunk.length;
+      if(size>2*1024*1024) return finish();
+      buffer+=decoder.write(chunk);
+      let end;
+      while(!done && (end=buffer.indexOf('\n'))>=0) {
+        const line=buffer.slice(0,end).trim();
+        buffer=buffer.slice(end+1);
+        if(!line) continue;
+        let msg;
+        try { msg=JSON.parse(line); } catch { return finish(); }
+        if(!msg || msg.method) continue;
+        if(!initialized && msg.id==='init') {
+          if(msg.error || !msg.result) return finish();
+          initialized=true;
+          send({method:'initialized'});
+          send({id:'hooks',method:'hooks/list',params:{cwds:[cwd]}});
+        } else if(initialized && msg.id==='hooks') return finish(msg.error?undefined:msg.result?.data);
+      }
+    });
+    send({id:'init',method:'initialize',params:{
+      clientInfo:{name:'yuantable_local_hook_check',title:'YuanTable',version:'0.1'},capabilities:{experimentalApi:true}}});
+  });
+}
+
+export async function codexMeetingTrust({exe,cwd,env,hook,approval,participant=false},launch=spawn,timeout=4000) {
+  const unknown={status:'unknown'};
+  if(!exe || !path.isAbsolute(exe) || !cwd || !path.isAbsolute(cwd) || !hook?.command || !hook.configFile) return unknown;
+  const same=(a,b)=>typeof a==='string' && path.isAbsolute(a) && path.relative(a,b)==='';
+  let rows;
+  try { rows=await listHooks(exe,cwd,env,launch,timeout); }
+  catch { return unknown; }
+  if(!Array.isArray(rows)) return unknown;
+  const groups=rows.filter(r=>same(r?.cwd,cwd));
+  if(groups.length!==1 || !Array.isArray(groups[0].hooks)) return unknown;
+  const {hooks,errors,warnings}=groups[0];
+  let uncertain=!Array.isArray(errors) || errors.length || !Array.isArray(warnings) || warnings.length;
+  const required=['PreToolUse','PostToolUse','Stop'];
+  if(approval) required.push('PermissionRequest');
+  if(participant) required.push('UserPromptSubmit','PostCompact');
+  const blocked=[];
+  for(const name of required) {
+    const event=name[0].toLowerCase()+name.slice(1);
+    const matches=hooks.filter(h=>h?.handlerType==='command' && h.eventName===event &&
+      h.command===hook.command && same(h.sourcePath,hook.configFile) &&
+      (!hook.pluginId || h.pluginId===hook.pluginId));
+    if(matches.some(h=>h.enabled===false || h.trustStatus==='modified' || h.trustStatus==='untrusted')) {
+      blocked.push(name);
+      continue;
+    }
+    const [h]=matches;
+    if(matches.length!==1 || h.enabled!==true || h.async!==false ||
+      h.matcher!==(name==='PermissionRequest'?'^Bash$':null) ||
+      !['trusted','managed'].includes(h.trustStatus)) uncertain=true;
+  }
+  if(blocked.length) return {status:'blocked',blocked};
+  return uncertain?unknown:{status:'trusted'};
+}
+
+// The plugin installer uses the same local path and lossless JSON checks as
+// legacy migration. Never treat a junction below the resolved host as ours.
+export const setupFiles={local,directory,regular,read,parse,sha,identity};
 
 export function applyHooks(id,options,expectedRevision,enable) {
   try {

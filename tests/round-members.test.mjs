@@ -48,6 +48,19 @@ function fixture(t) {
   return {cmd,keys,create,db,wire,sessions,reboot,inspect,preview,apply,save,unread,change,get table(){return round.table;}};
 }
 
+test('换绑撤销本桌短会关系，原席回来也不会恢复旧授权',async t=>{
+  const f=fixture(t),[owner,guest,other]=f.keys;
+  f.create([owner,guest],{[guest]:'临时同事'});
+  const get=()=>f.cmd('consult.get',{owner});
+  await f.cmd('consult.set',{owner,version:get().version,confirmed:true,policy:{seats:[guest],limit:1,personal:false}});
+  assert.deepEqual(get().policy.seats,[guest]);
+  f.change('replace',guest,{target:other,history:'none'});
+  assert.equal(get().policy,undefined);
+  f.change('replace',other,{target:guest,history:'none'});
+  f.reboot();
+  assert.equal(get().policy,undefined);
+});
+
 test('建桌前登记身份牌。同名标题按完整身份选择，临时称呼重启保留，复制后独立',t=>{
   const {cmd,keys:[a,b,c],create,change,reboot,preview}=fixture(t);
   const first=preview('register',a,{name:'设计',role:'界面',avatar:'紫'});

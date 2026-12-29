@@ -87,14 +87,17 @@ export function batchTests(fixture) {
     // This simulates the user's own review and merge, outside YuanTable.
     git('merge','--ff-only','-q',review.reviewBranch);
     const cleanup=view('cleanup',batch.id);
+    assert.equal(cleanup.deleteReview,true);
+    assert.match(cleanup.details,/删除上述任务分支和候选分支/);
     assert.ok(git('branch','--list','codex/yt-task-*'));
     assert.equal(apply(cleanup).state,'closed');
     assert.equal(git('branch','--list','codex/yt-task-*'),'');
-    assert.equal(git('rev-parse',review.reviewBranch),review.candidate);
+    assert.equal(git('branch','--list','codex/yt-review-*'),'');
     assert.equal(git('rev-parse','main'),review.candidate);
     assert.equal(git('status','--porcelain'),'');
     restart();
     assert.equal(cmd('batchList')[0].state,'closed');
+    assert.match(cmd('batchList')[0].instruction,/已删除本批任务分支和候选分支/);
     assert.ok(cmd('batchList')[0].instruction.includes(tip));
     assert.equal(cmd('status').editRows.length,3);
   });
@@ -130,7 +133,7 @@ export function batchTests(fixture) {
     write('B','base');
     assert.equal(apply(view('cleanup',b.id)).state,'closed');
     assert.equal(git('branch','--list',b.taskBranch.slice(11)),'');
-    assert.equal(git('rev-parse',b.reviewBranch),b.candidate);
+    assert.equal(git('branch','--list',b.reviewBranch.slice(11)),'');
     assert.equal(git('rev-parse','HEAD'),b.candidate);
   });
 
@@ -331,8 +334,11 @@ export function batchTests(fixture) {
     assert.equal(review.candidate,commit);
     assert.equal(review.state,'review');
     interrupt(view('cleanup',b.id));
-    assert.equal(recover().state,'closed');
+    const closed=recover();
+    assert.equal(closed.state,'closed');
+    assert.match(closed.instruction,/已删除本批任务分支和候选分支/);
     assert.equal(git('rev-parse','main'),commit);
     assert.equal(git('branch','--list','codex/yt-task-*'),'');
+    assert.equal(git('branch','--list','codex/yt-review-*'),'');
   });
 }

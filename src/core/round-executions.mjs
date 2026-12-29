@@ -70,7 +70,8 @@ export function executionRows(t,running) {
       (hook.edit.bound?' · 写前检查已响应':' · 等待写前检查'):'';
     const steerStatus=hook?.steerStatus;
     const steer=steerStatus==='pending'?'转向待递交 · ':steerStatus==='sent'?'新指令已交给钩子 · ':'';
-    const phase=run?steer+(run.reviews?run.reviews.phase+' · ':'')+run.phase+(hook?' · '+hook.status():'')+editing:
+    const phase=run?steer+(run.reviews?run.reviews.phase+' · ':'')+run.phase+(hook?' · '+hook.status():'')+editing+
+      (run.invitation?' · '+run.invitation.phase:''):
       stale?'上轮指向旧分段，请先查看投递并核对原窗口。':ticket.warning || '上次中断，请核对原会话。';
     return {id,key,label:t.names[key],inputNumber,kind:work.kind,requestId:request?.id,
       canSteer:!!hook?.canSteer,steerStatus,

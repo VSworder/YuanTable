@@ -162,6 +162,8 @@ internal static class DesktopSmoke
         }
         ArrangeRoom(win,1280);
         Check(224,320);
+        if(Math.Abs(room.Rail.ActualWidth-54)>1 || room.ShelfContacts!=room.Rail.AddressBook)
+            throw new IOException("Missing navigation or contacts target at desktop width");
         Drag(room.ShelfDivider,4000);
         Check(room.Body.ActualWidth-320-440,320);
         Drag(room.ShelfDivider,-4000);
@@ -182,6 +184,7 @@ internal static class DesktopSmoke
         if(room.SettingsDivider.Visibility!=Visibility.Collapsed) throw new IOException("Hidden settings still draggable");
         Click(room.SettingsToggle);
         ArrangeRoom(win,916);
+        if(Math.Abs(room.Rail.ActualWidth-32)>1) throw new IOException("Compact navigation consumed a desk column");
         if(room.SideColumn.ActualWidth<143 || room.SettingsColumn.ActualWidth<299 ||
            room.Body.ColumnDefinitions[1].ActualWidth<439)
             throw new IOException("Narrow window lost column minimums");
@@ -596,10 +599,145 @@ internal static class DesktopSmoke
         Console.WriteLine("Isolated contact dialogs: alias, promotion, copy, conflicts, rebind, cancel, delete, lookup OK");
     }
 
+    // Start the actual core with the Explorer failure case, without reading HKCU
+    // or launching anything from the simulated npm installation.
+    private static async Task CheckMissingCodexEnvironment(string dir)
+    {
+        var home=Path.Combine(dir,"codex");
+        var exe=Path.Combine(dir,@"node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe");
+        foreach(var file in new[]{exe,Path.Combine(dir,@"bin\codex.cmd"),Path.Combine(dir,@"node_modules\.bin\codex.cmd"),
+            Path.Combine(dir,@"node_modules\@openai\codex\package.json")}) {
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file,"fixture");
+        }
+        var before=new[]{"PATH","APPDATA","LOCALAPPDATA","CODEX_HOME"}.ToDictionary(k=>k,k=>Environment.GetEnvironmentVariable(k));
+        try {
+            var nodeDir=before["PATH"]!.Split(Path.PathSeparator).Select(p=>p.Trim('"'))
+                .First(p=>Path.IsPathFullyQualified(p) && File.Exists(Path.Combine(p,"node.exe")));
+            Environment.SetEnvironmentVariable("PATH",nodeDir);
+            Environment.SetEnvironmentVariable("APPDATA",dir);
+            Environment.SetEnvironmentVariable("LOCALAPPDATA",dir);
+            Environment.SetEnvironmentVariable("CODEX_HOME",null);
+            await using var client=new CoreClient(Path.Combine(dir,"missing-env"),()=>home);
+            await client.SendAsync(new {op="hello"});
+            var access=await client.SendAsync(new {op="access.status"});
+            var list=await client.SendAsync(new {op="round.list"});
+            if(access.GetProperty("codexHome").GetString()!=home || access.GetProperty("codex").GetString()!=exe ||
+                !access.GetProperty("codexIndex").GetBoolean() || !client.CodexHomeNotice.Contains("CODEX_HOME") ||
+                list.GetProperty("items").EnumerateArray().Count(x=>x.GetProperty("harness").GetString()=="codex")!=2 ||
+                Environment.GetEnvironmentVariable("CODEX_HOME")!=null)
+                throw new IOException("Codex executable, access page and round seats must share the recovered home");
+            Console.WriteLine("Isolated Codex user home without inherited CLI path or CODEX_HOME OK");
+        } finally {
+            foreach(var pair in before) Environment.SetEnvironmentVariable(pair.Key,pair.Value);
+        }
+    }
+
+    private static async Task CheckDirectory(MainWindow win,bool preview)
+    {
+        var chat=win.Chat;
+        Click(chat.AddressBook);
+        await WaitUntil(()=>!chat.Busy);
+        if(chat.BookPage.Visibility!=Visibility.Visible || chat.MessageList.Visibility!=Visibility.Collapsed ||
+           chat.MessageBodyPanel.Visibility!=Visibility.Collapsed || win.Round.Visibility!=Visibility.Collapsed ||
+           chat.BookFirst.Visibility!=Visibility.Visible || chat.BookRows.Items.Count!=0 || win.Title!="通讯录 · YuanTable")
+            throw new IOException("Empty address book must open without a table: "+chat.BookNotice.Text);
+        if(preview) Capture(win,"contacts-empty.png",916,686);
+        if(Environment.GetEnvironmentVariable("YUANTABLE_CHECK_MEMBER_DIALOGS")=="1") {
+            // Drive only this isolated window and its owned WPF dialogs.
+            new WindowInteropHelper(win).EnsureHandle();
+            async Task Manage(Button trigger,string? title,string? name,int expected,bool cancel=false)
+            {
+                bool entered=false,reviewed=false;
+                Exception? failure=null;
+                var observer=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromMilliseconds(30)};
+                var elapsed=Stopwatch.StartNew();
+                observer.Tick+=(_,_)=>{
+                    var child=win.OwnedWindows.Cast<Window>().FirstOrDefault(w=>w.IsVisible);
+                    if(child==null) return;
+                    var picker=child as MemberWindow;
+                    var dialog=picker==null?child:picker.OwnedWindows.Cast<Window>().FirstOrDefault(w=>w.IsVisible);
+                    try {
+                        if(failure!=null || elapsed.Elapsed.TotalSeconds>=7) throw new IOException("Picker did not finish");
+                        if(dialog!=null) {
+                            dialog.UpdateLayout();
+                            var text=string.Join(" ",Descendants<TextBlock>(dialog).Select(t=>t.Text));
+                            if(trigger==chat.BookDelete?!text.Contains("历史发言"):!text.Contains(name!))
+                                throw new IOException("Incorrect contact preview: "+text);
+                            reviewed=true;
+                            Click(Buttons(dialog).Single(b=>b.Content?.ToString()==(trigger==chat.BookDelete?"确认删除":"确认")));
+                        } else if(picker!=null && picker.IsEnabled) {
+                            if(entered) throw new IOException("Contact change failed: "+picker.Notice.Text);
+                            entered=true;
+                            if(picker.Scope.Visibility==Visibility.Visible || picker.DirectPanel.Visibility==Visibility.Visible ||
+                                picker.Rows.Items.Count!=expected) throw new IOException("Unexpected candidates");
+                            if(cancel) { picker.DialogResult=false; return; }
+                            if(title!=null) {
+                                picker.Query.Text=title;
+                                if(picker.Rows.Items.Count!=1) throw new IOException("Native title filter failed");
+                                picker.Rows.SelectedIndex=0;
+                            }
+                            if(picker.AliasPanel.Visibility==Visibility.Visible || picker.HistoryPanel.Visibility==Visibility.Visible)
+                                throw new IOException("Picker exposed table actions");
+                            if(trigger==chat.BookRebind) Click(picker.Invite);
+                            else {
+                                if(!picker.Profile.IsExpanded || picker.SeatActions.Visibility==Visibility.Visible)
+                                    throw new IOException("Missing contact form");
+                                picker.Nick.Text=name!;
+                                picker.Role.Text="界面体验";
+                                Click(picker.Save);
+                            }
+                        }
+                    } catch(Exception ex) {
+                        failure??=ex;
+                        if(dialog!=null) dialog.DialogResult=false;
+                        else if(picker?.IsEnabled==true) picker.DialogResult=false;
+                    }
+                };
+                observer.Start();
+                try { Click(trigger); await WaitUntil(()=>!chat.Busy); }
+                finally { observer.Stop(); }
+                if(failure!=null) throw failure;
+                if((!entered && trigger!=chat.BookDelete) || reviewed==cancel)
+                    throw new IOException("Missing directory confirmation: "+chat.BookNotice.Text);
+            }
+            await Manage(chat.BookFirst,"会话选择器","林航",3);
+            var oldId=chat.BookId.Text;
+            if(chat.BookName.Text!="林航" || chat.BookDetail.Visibility!=Visibility.Visible || oldId=="")
+                throw new IOException("Added contact did not open its details");
+            await Manage(chat.BookAdd,"转发端","顾遥",2);
+            if(chat.BookName.Text!="顾遥" || chat.BookRows.Items.Count!=2) throw new IOException("Wrong selection after add");
+            if(preview) Capture(win,"contact-details.png",916,686);
+            chat.BookSearch.Text="不存在的名字";
+            if(chat.BookRows.Items.Count!=0 || chat.BookDetail.Visibility==Visibility.Visible)
+                throw new IOException("Filter retained stale details");
+            chat.BookSearch.Text=oldId;
+            if(chat.BookName.Text!="林航" || chat.BookRows.Items.Count!=1) throw new IOException("Contact ID search failed");
+            await Manage(chat.BookEdit,null,"林舟",3);
+            await Manage(chat.BookRebind,null,null,1,true);
+            if(chat.BookId.Text!=oldId || chat.BookName.Text!="林舟") throw new IOException("Cancelled rebind changed contact");
+            await Manage(chat.BookRebind,"第三席","林舟",1);
+            Click(chat.BookRefresh);
+            await WaitUntil(()=>!chat.Busy);
+            if(chat.BookId.Text==oldId || !chat.BookPrevious.Text.Contains(oldId) || chat.BookName.Text!="林舟" ||
+                !chat.BookTitle.Text.Contains("第三席")) throw new IOException("Rebind did not preserve contact history");
+            await Manage(chat.BookDelete,null,null,0);
+            await Manage(chat.BookDelete,null,null,0);
+            if(chat.BookRows.Items.Count!=0 || chat.BookFirst.Visibility!=Visibility.Visible)
+                throw new IOException("Last deletion should return to the empty address book");
+            Console.WriteLine("Standalone directory: add, select, filter, edit, cancel, rebind, refresh and delete OK");
+        }
+        Click(chat.Messages);
+        if(chat.BookPage.Visibility!=Visibility.Collapsed || chat.MessageList.Visibility!=Visibility.Visible ||
+            chat.Entries.Items.Count!=0) throw new IOException("Managing contacts changed the table list");
+    }
+
     public static async Task RunAsync(string dir, bool preview)
     {
         if(Environment.GetEnvironmentVariable("YUANTABLE_CHECK_CHROME")=="1") await CheckWindowChromeAsync();
         await SeedSessions(dir);
+        await CheckMissingCodexEnvironment(dir);
+        await MainWindow.CheckTrayAsync(Path.Combine(dir,"tray"));
         CheckMessageBody(preview);
         var checkDir=Path.Combine(dir,"access-check");
         await using(var probe=new CoreClient(checkDir)) {
@@ -627,6 +765,8 @@ internal static class DesktopSmoke
             if(chat.Examples.Visibility!=Visibility.Collapsed || chat.ResumeTable.Visibility!=Visibility.Collapsed)
                 throw new IOException("New users should start with a real table, without demos or a stale shortcut");
             if (preview) Capture(win,"welcome-preview.png");
+            await CheckDirectory(win,preview || Environment.GetEnvironmentVariable("YUANTABLE_CHECK_DIRECTORY_LAYOUT")=="1");
+            CheckTitle("消息");
             Click(chat.StartRound);
             var round=win.Round;
             await WaitUntil(()=>!round.Busy && round.Sessions.Items.Count==3 && round.EngineFilter.Items.Count==6);
@@ -639,11 +779,11 @@ internal static class DesktopSmoke
             round.EngineFilter.SelectedIndex=2;
             round.Search.Text="转发端";
             round.Sessions.SelectedIndex=0;
-            await WaitUntil(()=>!round.Busy && round.Title.Text.Contains("会话选择器") && round.Sub.Text.Contains("共 3 次"));
+            await WaitUntil(()=>!round.Busy && round.Title.Text=="已选 2 席" && round.Sub.Text.Contains("全桌参与"));
             round.EngineFilter.SelectedIndex=1;
             round.Search.Text="第三席";
             round.Sessions.SelectedItems.Add(round.Sessions.Items[0]);
-            await WaitUntil(()=>!round.Busy && round.Order.Items.Count==3 && round.Sub.Text.Contains("共 4 次"));
+            await WaitUntil(()=>!round.Busy && round.Order.Items.Count==3 && round.Title.Text=="已选 3 席");
             round.EngineFilter.SelectedIndex=3;
             if(round.Sessions.Items.Count!=0 || round.Order.Items.Count!=3 || !round.NoSessions.Text.Contains("尚未接入"))
                 throw new IOException("Unavailable engine exposed or selection lost");
@@ -660,7 +800,9 @@ internal static class DesktopSmoke
             CheckTitle("工程讨论 · 闲聊");
             await WaitUntil(()=>round.DeskList.Items.Count==1);
             CheckShelfBackground(round);
-            if(round.AutoOrder.IsChecked!=true || round.Shelf.Visibility!=Visibility.Visible ||
+            if(round.AutoOrder.IsChecked!=true || round.TotalLimit.Text!="30" || round.SeatLimit.Text!="30" ||
+               round.RoundLimit.SelectedIndex!=2 || round.ParticipationText.Text!="全桌参与" ||
+               round.Shelf.Visibility!=Visibility.Visible ||
                round.SeatsFrame.Visibility!=Visibility.Collapsed || round.PickerFrame.Visibility!=Visibility.Collapsed ||
                round.AgendaDetails.Visibility!=Visibility.Collapsed || round.DeskTools.Visibility!=Visibility.Visible)
                 throw new IOException("Expected automatic chat with visible messages and folded settings");
@@ -672,6 +814,14 @@ internal static class DesktopSmoke
             if(round.StagedMessages.Items.Count!=2 || round.ChatHold.Visibility!=Visibility.Visible || round.Feed.Items.Count!=0 ||
                round.Draft.Text!="" || round.Review.Visibility==Visibility.Visible || round.Active)
                 throw new IOException("Private staged chat leaked or generated a preview");
+            await WaitUntil(()=>Keyboard.Modifiers==ModifierKeys.None);
+            round.CheckInputAndSearch(width=>ArrangeRoom(win,width));
+            round.CheckWritingArea(width=>ArrangeRoom(win,width));
+            if(preview) {
+                Click(round.ShowBulletin);
+                Capture(win,"ux-bulletin.png",1280,800);
+                Click(round.SettingsToggle);
+            }
             CheckStagedChat(win);
             // Stop before round.send. These two isolated Codex transcripts can be
             // previewed offline, but the smoke suite may never invoke an engine.
@@ -680,6 +830,24 @@ internal static class DesktopSmoke
                round.Active || round.Feed.Items.Count!=0 || round.StagedMessages.Items.Count!=2 ||
                !round.SendNotice.Text.Contains("自动转发") || !round.SendNotice.Text.Contains("只读接续"))
                 throw new IOException("Chat should be ready after one hold, with both bubbles still private: "+round.Status.Text);
+            async Task CheckDecisionPreview(string body)
+            {
+                var before=(round.Sequence.Text,round.Closing.IsChecked,round.AutoOrder.IsChecked,round.Draft.Text,
+                    round.StagedMessages.Items.Count,round.Feed.Items.Count);
+                if(round.Announce.Visibility!=Visibility.Visible || !round.Announce.IsEnabled)
+                    throw new IOException("Missing decision action on a populated composer");
+                Click(round.Announce);
+                await WaitUntil(()=>!round.Busy);
+                if(round.Active || round.Review.Visibility!=Visibility.Visible || !round.ReviewTitle.Text.Contains("2 席各回应一次") ||
+                   !round.Details.Text.Contains(body) || !round.Details.Text.Contains("不转发彼此的回应"))
+                    throw new IOException("Decision must preview two distinct seats before delivery: "+round.Status.Text);
+                Click(Buttons(round.Review).First(b=>b.Content?.ToString()=="返回"));
+                if(round.Review.Visibility==Visibility.Visible || round.Active ||
+                   before!=(round.Sequence.Text,round.Closing.IsChecked,round.AutoOrder.IsChecked,round.Draft.Text,
+                    round.StagedMessages.Items.Count,round.Feed.Items.Count))
+                    throw new IOException("Cancelling a decision preview changed input, order or history");
+            }
+            await CheckDecisionPreview("改过的第一条");
             Click(round.ResetOrder);
             if(preview) Capture(win,"staged-chat.png",1120);
             Click(round.TopicMode);
@@ -690,9 +858,40 @@ internal static class DesktopSmoke
             Click(round.SettingsToggle);
             if(round.SeatsFrame.Visibility!=Visibility.Visible) throw new IOException("Missing desk settings");
             CheckDividers(win);
+            if(round.AutoOrder.IsChecked!=true || round.ManualSequence.Visibility!=Visibility.Collapsed ||
+               round.AgendaDetails.Visibility!=Visibility.Collapsed || round.Sequence.Text!="1 2 3" ||
+               round.HeaderBudget.Text.Contains("上限") || round.Sub.Text.Contains("先发"))
+                throw new IOException("Topic should start with a compact automatic roster");
+            Click(Buttons(round.Order).Where(b=>b.Content?.ToString()=="跳过").ElementAt(1));
+            ArrangeRoom(win,916);
+            if(round.Sequence.Text!="1 3" || round.ParticipationText.Text!="已选 2/3 席")
+                throw new IOException("Participation not updated after exclusion: "+round.ParticipationText.Text);
+            if(preview) Capture(win,"auto-participants.png",916,686);
+            Click(Buttons(round.Order).Single(b=>b.Content?.ToString()=="加入"));
+            ArrangeRoom(win,1140);
+            if(round.ParticipationText.Text!="全桌参与" || round.Sequence.Text!="1 3 2")
+                throw new IOException("Restoring an individual participant lost the selection");
+            Click(round.ResetOrder);
+            Click(round.AgendaToggle);
+            if(round.AgendaDetails.Visibility!=Visibility.Visible || round.ManualSequence.Visibility!=Visibility.Collapsed)
+                throw new IOException("Automatic mode should not ask for an order");
+            round.TotalLimit.Text="7";
+            round.SeatLimit.Text="3";
+            round.RoundLimit.SelectedIndex=0;
+            round.PauseEach.IsChecked=true;
+            round.AutoOrder.IsChecked=true;
+            if(round.TotalLimit.Text!="7" || round.SeatLimit.Text!="3" || round.RoundLimit.SelectedIndex!=0)
+                throw new IOException("Changing strategies widened a custom budget");
+            Click(round.ResetLimits);
+            if(round.TotalLimit.Text!="30" || round.SeatLimit.Text!="30" || round.RoundLimit.SelectedIndex!=2 ||
+               round.Sequence.Text!="1 2 3") throw new IOException("Reset affected the wrong settings");
+            if(preview) Capture(win,"auto-advanced.png",1140);
             round.FixedOrder.IsChecked=true;
             Click(round.ResetOrder);
+            if(round.ManualSequence.Visibility!=Visibility.Visible || round.TotalLimit.Text!="4" || round.SeatLimit.Text!="2")
+                throw new IOException($"Manual controls lost their original defaults: {round.ManualSequence.Visibility} {round.TotalLimit.Text}/{round.SeatLimit.Text}");
             if(preview) Capture(win,"topic-settings.png",1140);
+            Click(round.AgendaToggle);
             round.Draft.Text="讨论消息回执需要哪些字段。请圆桌先提案，转发端补充，再由圆桌回应。";
             Click(round.ArrangeSeats);
             void MoveFirstDown()
@@ -720,6 +919,7 @@ internal static class DesktopSmoke
             var ordered=round.Sessions.Items.Cast<RoundView.Session>().OrderBy(s=>s.Title.Contains("会话选择器")?0:s.Harness=="agy"?1:2).ToArray();
             Click(Buttons(round.Order).Where(b=>b.Content?.ToString()=="跳过").ElementAt(1));
             if(round.Sequence.Text!="1 3 1" || round.Closing.IsChecked!=true) throw new IOException("Skip lost the order");
+            await CheckDecisionPreview(round.Draft.Text);
             Click(Buttons(round.Order).First(b=>b.Content?.ToString()=="点名"));
             if(round.Sequence.Text!="1" || round.Closing.IsChecked==true || round.PauseEach.IsChecked!=true)
                 throw new IOException("Mention must switch to a single dynamic turn");
@@ -815,7 +1015,8 @@ internal static class DesktopSmoke
                 Click(Buttons(round.Review).First(b=>b.Content?.ToString()=="返回"));
             }
             round.AutoOrder.IsChecked=true;
-            if(round.Sequence.Text!="1 2 3" || round.Closing.IsChecked==true || round.Closing.Visibility!=Visibility.Collapsed ||
+            if(round.TotalLimit.Text!="4" || round.SeatLimit.Text!="2" ||
+               round.Sequence.Text!="1 2 3" || round.Closing.IsChecked==true || round.Closing.Visibility!=Visibility.Collapsed ||
                round.TopicSend.Content.ToString()!="自动接话") throw new IOException("Unexpected automatic roster");
             Click(Buttons(round.Order).Where(b=>b.Content?.ToString()=="跳过").ElementAt(1));
             if(round.Sequence.Text!="1 3") throw new IOException("Excluded seat retained in automatic roster");
@@ -834,7 +1035,7 @@ internal static class DesktopSmoke
             await WaitUntil(()=>!round.Busy);
             if(round.Review.Visibility!=Visibility.Visible || round.Discussion.Visibility!=Visibility.Visible ||
                !round.ReviewTitle.Text.Contains("最多 4 次") || !round.Confirm.Content.ToString()!.Contains("自动接话") ||
-               new[]{"Codex 2 先发","Codex 1","每席最多 2 次","整轮 30 分钟","自动转发","提前停止","重新确认"}
+               new[]{"Codex 1 先发","Codex 2","近期开场","每席最多 2 次","整轮 30 分钟","自动转发","提前停止","重新确认"}
                    .Any(part=>!round.Details.Text.Contains(part)) ||
                new[]{"Antigravity","固定顺序","第 2 次","转发端 · 消息回执"}.Any(round.Details.Text.Contains))
                 throw new IOException("Automatic preview does not match the eligible seats and budget. "+round.Status.Text);
@@ -858,6 +1059,9 @@ internal static class DesktopSmoke
             CheckTitle("程序架构 · 议题");
             if(round.AutoOrder.IsChecked!=true || round.Sequence.Text!="3 1" || round.Draft.Text!=agendaBefore.Item1)
                 throw new IOException("Automatic draft lost on rename");
+            // Rename rebuilds Order.ItemsSource. Generate its templates even on
+            // the offscreen window before looking for the new seat buttons.
+            ArrangeRoom(win,916);
             Click(Buttons(round.Order).First(b=>b.Content?.ToString()=="点名"));
             if(round.PauseEach.IsChecked!=true || round.AutoOrder.IsChecked==true || round.Sequence.Text!="1" ||
                round.Closing.Visibility!=Visibility.Visible) throw new IOException("Mention retained automatic delivery");
@@ -886,7 +1090,7 @@ internal static class DesktopSmoke
             if(round.Draft.Text!="" || round.Order.Items.Count!=3 || round.Feed.Items.Count!=0 || round.Review.Visibility==Visibility.Visible)
                 throw new IOException("Unexpected state copied");
             round.Draft.Text="设计草稿";
-            Click(round.Back);
+            Click(round.Rail.Messages);
             await WaitUntil(()=>!chat.Busy && chat.Entries.Items.Count==2);
             CheckTitle("消息");
             if(preview) Capture(win,"table-list.png",910);
@@ -896,6 +1100,13 @@ internal static class DesktopSmoke
             await WaitUntil(()=>!round.Busy && round.Title.Text=="交互设计");
             CheckTitle("交互设计 · 议题");
             if(round.Draft.Text!="设计草稿" || round.Active) throw new IOException("Resuming changed draft or called a model");
+            Click(round.ShelfContacts);
+            await WaitUntil(()=>!chat.Busy && chat.BookPage.Visibility==Visibility.Visible);
+            CheckTitle("通讯录");
+            Click(chat.Messages);
+            Click(chat.ResumeTable);
+            await WaitUntil(()=>!round.Busy && round.Title.Text=="交互设计");
+            if(round.Draft.Text!="设计草稿" || round.Active) throw new IOException("Directory navigation changed the table draft");
             await WaitUntil(()=>round.DeskList.Items.Count==2);
             round.DeskFilter.Text="程序架构";
             if(round.DeskList.Items.Count!=1) throw new IOException("Desk filter ignored");
@@ -1079,5 +1290,162 @@ internal static class DesktopSmoke
         }
         finally { await reopened.StopAsync(); }
         await WorkPanelSmoke.RunAsync(dir, Click, WaitUntil, Buttons, preview);
+    }
+}
+
+public partial class RoundView
+{
+    internal void CheckWritingArea(Action<int> arrange)
+    {
+        static void Check(bool ok,string why) { if(!ok) throw new IOException(why); }
+        arrange(1280);
+        int before=StagedMessages.Items.Count;
+        Check(Draft.ActualHeight>=148 && ComposerGrip.Visibility==Visibility.Visible,"Small chat editor");
+        var sample=string.Join("\r\n",Enumerable.Repeat("仅本地文字，调整范围不发送。",32));
+        Draft.Text=sample;
+        arrange(1280);
+        Check(Draft.ActualHeight>151 && Draft.ActualHeight<=Body.ActualHeight*.48+1 &&
+              Draft.ExtentHeight>Draft.ViewportHeight,"Composer did not grow and scroll at half height: "+Draft.ActualHeight);
+        Draft.Select(7,4);
+        var selected=Draft.SelectedText;
+        SetExpanded(true,false);
+        arrange(916);
+        Check(writingExpanded && Grid.GetColumnSpan(ComposerFrame)==3 && Draft.SelectionStart==7 &&
+              Draft.SelectedText==selected && Draft.Text==sample,"Expanded draft or selection lost");
+        SetExpanded(false,false);
+        arrange(1280);
+        Check(!writingExpanded && Grid.GetColumnSpan(ComposerFrame)==1 && Draft.SelectedText==selected &&
+              Draft.Text==sample,"Restoring editor lost text");
+        Draft.Clear();
+        arrange(1280);
+        ComposerGrip.RaiseEvent(new DragDeltaEventArgs(0,-42){RoutedEvent=Thumb.DragDeltaEvent});
+        arrange(1280);
+        Check(Draft.ActualHeight>=190,"Drag to expand");
+        writingHeight=null;
+        LayoutWritingArea();
+        var names=new MentionSearch();
+        Check(names.Matches("云舟",1,"云") && names.Matches("宁静",2,"nj") &&
+              names.Matches("宁静",2,"ningjing") && !names.Matches("宁静",2,"yz"),
+              "Chinese name filter, pinyin or initials failed; ICU unavailable="+names.Unavailable);
+        Check(MentionStart("user@ex",7)<0 && MentionStart("问 @abc",6)==2 && MentionStart("＠宁",2)==0,
+              "Mention candidate range");
+        var popup=new MentionPopupControl();
+        int picked=-1;
+        popup.Chosen+=i=>picked=i;
+        popup.SetItems(["云舟","宁静"],1);
+        popup.Measure(new Size(340,300));
+        popup.Arrange(new Rect(0,0,340,300));
+        popup.UpdateLayout();
+        Check(popup.Options.Items.Count==2 && !popup.Focusable && picked==-1,"Mention list stole focus or self-selected");
+        popup.SetItems([],0);
+        Check(popup.EmptyState.Visibility==Visibility.Visible && picked==-1,"Empty mention list");
+        Check(!Active && Feed.Items.Count==0 && before==StagedMessages.Items.Count,"Editor caused a send");
+        Console.WriteLine("Composer resize, selection, staged items, pinyin and mention list OK");
+    }
+    internal void CheckInputAndSearch(Action<int> arrange)
+    {
+        static void Require(bool test,string label) { if(!test) throw new IOException(""+label); }
+        Require(Keyboard.Modifiers==ModifierKeys.None,"Keyboard modifiers being held");
+        var original=Feed.ItemsSource;
+        var originalCount=StagedMessages.Items.Count;
+        var oldBudget=budget;
+        using var hidden=new HwndSource(new HwndSourceParameters("Input fixture") {
+            WindowStyle=unchecked((int)0x80000000),Width=1,Height=1 });
+        KeyEventArgs KeyRoute(Key key,RoutedEvent route) {
+            var e=new KeyEventArgs(Keyboard.PrimaryDevice,hidden,Environment.TickCount,key){RoutedEvent=route};
+            Draft.RaiseEvent(e); return e;
+        }
+        Draft.Text="夜航暂存一条";
+        var composition=new TextComposition(InputManager.Current,Draft,"夜");
+        Draft.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice,composition){RoutedEvent=TextCompositionManager.PreviewTextInputStartEvent});
+        Require(imeActive,"not composing");
+        KeyRoute(Key.Enter,Keyboard.PreviewKeyDownEvent);
+        Require(!enterDown&&!holdTimer.IsEnabled&&StagedMessages.Items.Count==originalCount && Draft.Text=="夜航暂存一条","IME Enter consumed");
+        Draft.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice,composition){RoutedEvent=TextCompositionManager.PreviewTextInputEvent});
+        Require(!imeActive,"composition not finished");
+        Require(KeyRoute(Key.Enter,Keyboard.PreviewKeyDownEvent).Handled,"normal Enter");
+        for(int i=0;i<10;i++) KeyRoute(Key.Enter,Keyboard.PreviewKeyDownEvent);
+        Require(enterDown && !holdTimer.IsEnabled && StagedMessages.Items.Count==originalCount+1 && Draft.Text=="","held Enter staged more than once");
+        KeyRoute(Key.Enter,Keyboard.PreviewKeyUpEvent);
+        Require(!enterDown,"key up");
+        BeginHold(false);
+        Require(holdTimer.IsEnabled,"hold timer start");
+        KeyRoute(Key.Enter,Keyboard.PreviewKeyUpEvent);
+        Require(!holdTimer.IsEnabled&&ChatFill.ScaleX==0,"release must cancel hold");
+        BeginHold(false);
+        Draft.RaiseEvent(new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice,Environment.TickCount,Draft,FindText){RoutedEvent=Keyboard.LostKeyboardFocusEvent});
+        Require(!holdTimer.IsEnabled&&!imeActive&&!enterDown,"focus loss");
+        BeginHold(false);
+        Draft.Text="打断长按";
+        Require(!holdTimer.IsEnabled,"draft changed while holding");
+        Draft.Clear();
+        BeginHold(false);
+        var old=TotalLimit.Text;
+        var oldDefaults=defaultLimits;
+        TotalLimit.Text="31";
+        Require(!holdTimer.IsEnabled,"Changing the scope must cancel a held batch");
+        TotalLimit.Text=old;
+        defaultLimits=oldDefaults;
+        Draft.Clear();
+        RemoveStaged(new Button{Tag=composerDraft.Parts.Last().Id},new RoutedEventArgs());
+        Require(!Active && Feed.Items.Count==0 && oldBudget==budget && StagedMessages.Items.Count==originalCount && Review.Visibility!=Visibility.Visible,"staged delivery");
+        Console.WriteLine("IME events, repeated Enter, early release, lost focus, changed text, no dispatch OK");
+        string KeyText(int i)=>"### 第 "+i+" 条\n\n**"+(i is 19 or 117 or 157 or 158?"月港灯塔":"日常检查")+"**　👩🏽‍💻🌙\n\n"+string.Concat(Enumerable.Repeat("专注计时器 · 夜航 第 "+i+" 条。",4));
+        Post Row(int i)=>new Post("user",KeyText(i),1700000000000L+i,"虚构席",null,false,i,null,"question",false,null,null,null);
+        var rows=Enumerable.Range(1,150).Select(Row).ToArray();
+        void Refresh(Post[] data) {Feed.ItemsSource=data;UpdateTopic(data);arrange(1240);}
+        void Next() { FindNext(this,new RoutedEventArgs()); Body.UpdateLayout(); }
+        void Hit(string label,int expected,string rank) =>
+            Require(Status.Text.StartsWith($"原话 #{expected}　") && FindCount.Text==rank,
+                $"{label}: expected #{expected}, {rank}, got {Status.Text}, {FindCount.Text}");
+        var originalBar=FindBar.Visibility;
+        try {
+            FindBar.Visibility=Visibility.Visible;
+            Refresh(rows);
+            FindText.Text="月港灯塔";
+            Next();Hit("first",117,"1 / 2");
+            var target=rows[116];
+            var line=(FrameworkElement)Feed.ItemContainerGenerator.ContainerFromItem(target);
+            Require(line!=null && line.TranslatePoint(new Point(),Scroll).Y<Scroll.ViewportHeight && line.TranslatePoint(new Point(),Scroll).Y+line.ActualHeight>0,"matched post invisible");
+            MessageBody? BodyIn(DependencyObject node) {
+                if(node is MessageBody m && m.Text==target.Text) return m;
+                for(int i=0;i<VisualTreeHelper.GetChildrenCount(node);i++) {
+                    var found=BodyIn(VisualTreeHelper.GetChild(node,i));if(found!=null)return found;
+                }
+                return null;
+            }
+            var body=BodyIn(line!);
+            if(body?.Child is not RichTextBox box) throw new IOException("missing formatted message");
+            box.SelectAll();
+            var memory=new DataObject(DataFormats.UnicodeText,box.Selection.Text);
+            box.RaiseEvent(new DataObjectCopyingEventArgs(memory,false));
+            Require(Equals(memory.GetData(DataFormats.UnicodeText),target.Text),"copy changed text");
+            var button=new Button{Tag=target.Number};
+            QuoteClicked(button,new RoutedEventArgs());
+            Require(QuoteLabel.ToolTip?.ToString()==$"#{target.Number} · {target.Speaker}　{target.Text}","quote changed text");
+            QuoteClicked(button,new RoutedEventArgs());
+            arrange(928);arrange(1520);
+            Console.WriteLine("150 posts, find, visible position, quote and in-memory copy match Markdown and emoji OK");
+            Refresh([..rows,Row(151)]);Next();Hit("unrelated arrival",19,"2 / 2");
+            Refresh([..rows,Row(151),Row(157)]);Next();Hit("new matching arrival and wrap",157,"1 / 3");
+            Refresh([..rows,Row(151),Row(157)]);Next();Hit("same feed refresh",117,"2 / 3");
+            Refresh([..rows,Row(151),Row(157),Row(158)]);
+            Require(FindCount.Text=="3 / 4","matching arrival moved selected post");
+            rows[116]=target with {Withdrawn=true};
+            Refresh([..rows,Row(151),Row(157),Row(158)]);
+            Require(FindCount.Text=="共 3 条","withdrawn match still selected");
+            Next();Hit("withdrawn result",19,"3 / 3");
+            FindText.Text="没有这个词";Next();
+            Require(FindCount.Text=="无匹配","empty search result");
+
+            FindText.Text="第 55 条";Next();Hit("changed query",55,"1 / 1");
+            var decision=Row(160) with {Kind="decision",Sources=[19,117,161,162]};
+            Refresh([..rows,decision,decision with {Number=161,Private=true},decision with {Number=162,Withdrawn=true},
+                decision with {Number=163,Author="member"}]);
+            Require(PlanDecisions() is [{Number:160,Sources:[19]}],"only public user decisions and visible sources may be offered");
+            Require(!Active && oldBudget==budget && StagedMessages.Items.Count==originalCount,"search changed state");
+        }finally {
+            FindBar.Visibility=originalBar;FindText.Text="";Feed.ItemsSource=original;UpdateTopic([]);arrange(1240);
+        }
     }
 }

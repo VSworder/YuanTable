@@ -27,12 +27,47 @@ public partial class RoundView
             return old!=(row with {Targets=old.Targets}) || !old.Targets.SequenceEqual(row.Targets);
         }).Any();
     }
+    private CooperationWindow.Outcome? latestOutcome;
+    private static CooperationWindow.Outcome? CurrentOutcome(State state)
+    {
+        var info=state.Cooperation;
+        if(state.Outcomes?.LastOrDefault() is not { } card || !card.Matches(info))return null;
+        return card with {Current=true,Info=info,Busy=state.Active || state.Pending || info?.Live==true,
+            ReadOnly=state.ReadOnly,OutsideExecution=state.Mode!="execute"};
+    }
+    private async void ReviewOutcomeClicked(object sender,RoutedEventArgs e)
+    {
+        if(sender is not Button {DataContext:CooperationWindow.Outcome item})return;
+        if(mode!="execute" || readOnly) {
+            Status.Text=readOnly?"本桌只读，请先核对缺席成员。":"请回执行模式查看成果。";return;
+        }
+        if(item.Archived) {
+            await Run(async()=>{
+                if(client==null || peer==null)return;
+                string table=peer;
+                var data=await client.SendAsync(new{op="round.coop.archive",peer=table,archive=item.Plan,
+                    card=item.Stamp,version=item.Version});
+                if(peer!=table || mode!="execute" || readOnly)return;
+                var viewer=new CooperationWindow(client.SendAsync,table,deskTitle,data,archive:true){Owner=Window.GetWindow(this)};
+                viewer.ShowWorkspace(Body);
+            });
+            return;
+        }
+        if(!item.Current || !item.SameVersion(latestOutcome)) {Status.Text="成果已变化，请核对最新版本。";return;}
+        await ShowPlanAsync(item);
+    }
     private Post[] WithCommands(State state)
     {
         displayedCommands=state.Directives??[];
-        if(displayedCommands.Length==0) return state.Posts;
+        if(displayedCommands.Length==0 && state.Outcomes is not {Length:>0}) return state.Posts;
         var cards=displayedCommands.ToLookup(c=>c.After);
-        return state.Posts.Select(p=>cards.Contains(p.Number)?p with {Commands=cards[p.Number].ToArray()}:p).ToArray();
+        // An unchanged delivery can have the same stamp across plan revisions.
+        var all=state.Outcomes??[];
+        var outcomes=all.Select((c,i)=>i==all.Length-1 && latestOutcome is { } current && c.SameVersion(current)
+            ?current:c with {Current=false,Historical=true,ReadOnly=state.ReadOnly,OutsideExecution=state.Mode!="execute"})
+            .ToLookup(c=>c.After);
+        return state.Posts.Select(p=>cards.Contains(p.Number)||outcomes.Contains(p.Number)?
+            p with {Commands=cards[p.Number].ToArray(),Outcomes=outcomes[p.Number].ToArray()}:p).ToArray();
     }
 
     private record TaskRow(int Number,string Owner,string Goal,string Status,bool Attention)
@@ -67,6 +102,7 @@ public partial class RoundView
         directives=state.Directives??[];
         if(mode!="execute" || peer==null) return;
         var answered=boardPosts.Where(p=>!p.Withdrawn && p.ReplyTo!=null).Select(p=>p.ReplyTo).ToHashSet();
+        var warnings=boardPosts.Where(p=>p.HasCommandNotice).Select(p=>p.ReplyTo).ToHashSet();
         var approvals=(state.Approvals??[]).Where(MatchesExecution).Select(c=>c.InputNumber).ToHashSet();
         var checks=editRows.Where(r=>r.CanCheck).Select(r=>r.InputNumber).ToHashSet();
         var rows=boardPosts.Where(p=>p.Author=="user" && p.Private && !p.Withdrawn &&
@@ -74,11 +110,11 @@ public partial class RoundView
             var job=executions.FirstOrDefault(x=>x.InputNumber==p.Number);
             var board=workBoard.FirstOrDefault(x=>x.Number==p.Number);
             var status=approvals.Contains(p.Number)?"待审批":board?.Cycle==true?"循环等待":
-                job?.Status??(checks.Contains(p.Number)?"待核对编辑权":board?.State??
+                job?.Status??(checks.Contains(p.Number)?"待核对编辑权":warnings.Contains(p.Number)?"已回复 · 命令提示":board?.State??
                 (answered.Contains(p.Number)?"已收到回报":"未见回报"));
             return new TaskRow(p.Number,p.RespondingTo??job?.Label??board?.Label??"原席位",
                 job?.Goal??p.Text,status,approvals.Contains(p.Number) || checks.Contains(p.Number) ||
-                job is {Active:false} || board?.Cycle==true);
+                job is {Active:false} || board?.Cycle==true || warnings.Contains(p.Number));
         }).OrderByDescending(t=>t.Attention).ThenByDescending(t=>executions.Any(e=>e.InputNumber==t.Number)).ToArray();
         if(!taskRows.SequenceEqual(rows) || TaskList.ItemsSource!=taskRows) {
             settingTasks=true;
@@ -108,7 +144,7 @@ public partial class RoundView
         var fraction=anchor==null?0:-anchor.TranslatePoint(new Point(),Scroll).Y/anchor.ActualHeight;
         foreach(var control in new FrameworkElement[]{ConversationHeader,Scroll,Empty,QuickDrawer,ComposerFrame})
             Grid.SetColumn(control,column);
-        ComposerFrame.Padding=expanded?new Thickness(12,10,12,12):new Thickness(22,14,22,19);
+        ComposerFrame.Padding=expanded?new Thickness(10,0,10,10):new Thickness(14,0,14,12);
         ConversationHeader.Padding=expanded?new Thickness(12,9,12,9):new Thickness(19,9,19,9);
         Dispatcher.InvokeAsync(()=>{
             if(desk!=peer || Grid.GetColumn(Scroll)!=column) return;
@@ -124,7 +160,7 @@ public partial class RoundView
         bool expanded=visible && BoardExpanded;
         var detail=expanded && TaskList.SelectedItem!=null;
         BoardHeader.Visibility=TaskBoard.Visibility=Shown(visible);
-        CollapseDesk.Visibility=Shown(!expanded);
+        CollapseDesk.Visibility=Visibility.Collapsed;
         MemberHeight.Height=expanded?new GridLength(0):new GridLength(1,GridUnitType.Star);
         TaskHeight.Height=visible?new GridLength(expanded?1:taskRows.Length==0?0.3:0.9,GridUnitType.Star):new GridLength(0);
         TaskListHeight.Height=new GridLength(detail?0.4:1,GridUnitType.Star);
@@ -140,7 +176,7 @@ public partial class RoundView
         DispatchToggle.ToolTip=dispatchPaused?"允许本桌再次派发，不会补发已取消的排队项。":
             "停止本桌新增派发，取消未投递排队。已送达的任务仍可能运行。";
         DispatchToggle.IsEnabled=client!=null && !busy && !readOnly;
-        CompactDispatch.Visibility=Shown(visible && !settingsOpen);
+        CompactDispatch.Visibility=Shown(visible && (!settingsOpen || bulletinOpen));
         CompactDispatch.IsEnabled=DispatchToggle.IsEnabled;
         if(visible) {
             // A serial call can temporarily disable seat editing. The board,
@@ -226,6 +262,7 @@ public partial class RoundView
             Add("已核实提交",string.Join("\n",record.Commits));
         }
         var reply=boardPosts.FirstOrDefault(p=>p.ReplyTo==row.Number && p.Private && !p.Withdrawn);
+        if(reply?.HasCommandNotice==true) Add("命令提示",reply.CommandNotice);
         Add("执行回报",reply?.Text,false);
         TaskDetailRows.ItemsSource=facts.ToArray();
         if(!Active || Parallel) _=ReadTaskDetailAsync(revision,row,facts);

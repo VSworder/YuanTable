@@ -87,6 +87,7 @@ function checkDesk(r,t,changingSeats) {
   const label='「'+title(t)+'」';
   check(!t.pending && !t.executions?.length && !t.card,label+'有未决回执或待答卡片，请先处理。');
   if(!changingSeats) return;
+  check(!t.coop,label+'已有协作计划，先结束计划再更换成员。');
   check(!t.budget?.paused,label+'有暂停中的讨论，请先结束本轮。');
   check(!r.edits.open().some(e=>e.peer===t.peer) && !r.batches.live().some(e=>e.peer===t.peer),
     label+'有未结清的编辑权或 Git 批次。');
@@ -175,14 +176,14 @@ export class RoundMembers {
     const t=r.table;
     check(!r.closed && !r.busy && r.items && (c.peer??null)===(t?.peer??null),'请刷新并核对当前圆桌。');
     if(c.op==='round.members.list') {
-      return {cards:this.cards(),seats:t?.members??{},former:t?.formerSeats??{}};
+      return {cards:this.cards(),seats:t?.members??{},former:t?.formerSeats??{},direct:r.manager.consult.info()};
     }
     if(c.op==='round.members.find') {
       const text=plain(c.text,256);
       check(text.length>=2 && Array.isArray(c.keys) && c.keys.length>0 && c.keys.length<=12 &&
         new Set(c.keys).size===c.keys.length && c.keys.every(key=>r.items.has(key)),
         '请选择 1 至 12 条本机候选会话，并提供至少两个字的原话。');
-      const fresh=new Map(r.wire.list().items.map(s=>[identity(s),s]));
+      const fresh=new Map(r.manager.sessions().items.map(s=>[identity(s),s]));
       return c.keys.map(key=>{
         const current=fresh.get(key);
         return {key,result:current && current.file===r.items.get(key).file?locate(current,text):'unavailable'};
@@ -220,7 +221,7 @@ export class RoundMembers {
     const pick=switching?target:key;
     const candidate=switching||joining||action==='register'||action==='attach'?available(r,pick):null;
     if(candidate) {
-      const fresh=r.wire.list().items.filter(s=>identity(s)===pick);
+      const fresh=r.manager.sessions().items.filter(s=>identity(s)===pick);
       check(fresh.length===1 && !fresh[0].problem && fresh[0].file===candidate.file,'会话目录或分段已变，请刷新后核对。');
     }
     const alias=!deleting && data.alias?nickname(data.alias):null;
@@ -292,6 +293,7 @@ export class RoundMembers {
         } else if(!binding.alias) desk.names[key]=after.name;
       }
       uniqueNames(desk);
+      if(structural || deleting || priorLabel!==desk.names[key]) delete desk.consultations;
       // Tell each returning member exactly once on their next approved
       // discussion turn. Renaming must not reset or forge a read receipt.
       if(structural || priorLabel!==desk.names[key])
@@ -312,7 +314,7 @@ export class RoundMembers {
       if(deleting) {
         // Only unlink the reviewed card. Do not bump table activity or
         // serialize the live session snapshot over an older stored record.
-        const unlink=this.db.prepare(`UPDATE session_tables SET data=json_set(data,?,json(?))
+        const unlink=this.db.prepare(`UPDATE session_tables SET data=json_remove(json_set(data,?,json(?)),'$.consultations')
           WHERE peer=? AND json_extract(data,?)=?`);
         const memberPath='$.members."'+key+'"';
         for(const desk of touched.values()) {
@@ -328,8 +330,11 @@ export class RoundMembers {
       if(!deleting) for(const desk of touched.values()) r.write(desk);
       this.db.exec('COMMIT');
     } catch(e) {this.db.exec('ROLLBACK');throw e;}
+    // Registration and rebinding also work with no open or linked desks.
+    if(after || deleting) r.manager.consult.refresh();
     if(deleting && t && touched.has(t.peer)) {
       t.members[key]=touched.get(t.peer).members[key];
+      delete t.consultations;
     } else if(t && touched.has(t.peer)) {
       const changed=touched.get(t.peer);
       changed.seats=changed.seats.map(s=>r.items.get(identity(s))??{...s,problem:'原会话缺席或工作区已变化'});

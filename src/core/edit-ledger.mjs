@@ -25,7 +25,7 @@ export function planEdits(mode,targetRepo) {
   return {mode,token,targetRepo:targetRepo||undefined};
 }
 
-function guidance(edit,root,nativeReview) {
+function guidance(edit,root,nativeReview,harness) {
   const prefix='& '+quote(process.execPath)+' '+quote(tool)+' --task '+edit.token;
   const git='git -C '+quote(root);
   return '本轮协作编辑（'+modeName(edit.mode)+'）。目标仓库为 '+root+'。编辑权、提交和交付路径均相对此目录。'+
@@ -33,6 +33,7 @@ function guidance(edit,root,nativeReview) {
     (nativeReview?'已选圆桌审批。命令工作目录始终保持原会话目录，包括调用圆桌 CLI 时。不要切换到目标仓库或其子目录，否则审批可能只出现在原窗口。文件工具和读写命令使用目标仓库内的绝对路径，Git 使用下方 git -C 写法。':
       '修改文件时使用目标仓库内的绝对路径，或在目标仓库根目录运行工具。')+
     'PowerShell 命令前缀仅本次有效，不要转发或写入文件。\n'+prefix+
+    (harness==='codex'?'\nCodex 的圆桌协作命令使用加密临时通道。使用上述前缀时保留原会话目录和默认沙箱，不申请提权。通道失败即停报，不重试。文件和 Git 操作仍遵循原生权限。':'')+
     '\n每条命令单独运行。先在前缀后加 locks 检查接入。默认只读，读文件无需申请。写入前加 edit 路径... 一次申请同批相对文件，成功后重读最新内容。冲突立即返回，不要持锁等待、轮询或绕过检查。'+
     (edit.mode==='strict'?"\n严格模式优先用原生文件工具。PowerShell 重读用 Get-Content -LiteralPath '文件绝对路径' -Raw。仅当任务允许追加整行且编码匹配时，可用 Add-Content -LiteralPath '文件绝对路径' -Value '文本'。使用字面量，勿用 .NET 表达式、管道或重定向。":'')+
     '\n在任务授权内自行决定提交时机。用 commit 路径... 只领要提交的文件，可选同批部分路径。按需 '+git+' add -- 指定路径，再 '+git+' commit --only -m "说明" -- 指定路径。'+
@@ -188,7 +189,7 @@ export class EditLedger {
         repo.branch===edit.repo.branch,'预览后仓库或分支已变化，请重新预览。');
       else edit.repo=repo;
       edit.origin=origin;
-      edit.rule=guidance(edit,writer.root,plan.nativeReview);
+      edit.rule=guidance(edit,writer.root,plan.nativeReview,item.harness);
     }
     plan.writer=writer;
   }

@@ -10,7 +10,7 @@ public partial class ApprovalPanel : UserControl
 {
     internal record Card(string Id,string MessageId,int InputNumber,string Label,string Harness,
         string SessionId,string Tool,string? Command,string Cwd,long ExpiresAt,string? Reason=null,string? TargetRepo=null,
-        bool Escalated=false,bool NativeOnly=false,bool CanLocate=false,string? FilePath=null)
+        bool Escalated=false,bool NativeOnly=false,bool CanLocate=false,string? FilePath=null,string? Ticket=null)
     {
         public string Title=>$"#{InputNumber}　{Label}";
         public string Caption=>(MayDecide?Tool:"原窗口　·　"+(FileAction??"权限请求"))+$"　·　{Id[..Math.Min(8,Id.Length)]}";
@@ -23,7 +23,7 @@ public partial class ApprovalPanel : UserControl
         internal bool MayLocate=>NativeOnly && CanLocate && Harness=="agy";
         // A missing nativeOnly field must never promote a file or unrecognized tool to a command.
         internal bool MayDecide=>!NativeOnly && !CanLocate && FilePath==null && !string.IsNullOrWhiteSpace(Command) &&
-            (Harness=="codex" && Tool=="Bash" || Harness=="agy" && Tool=="run_command" && !Escalated);
+            (Harness=="codex" && Tool=="Bash" || Harness=="agy" && Tool=="run_command");
         public override string ToString()=>Title;
     }
     // Kept distinct on the wire so locating a window can never carry a choice.
@@ -69,11 +69,12 @@ public partial class ApprovalPanel : UserControl
     {
         if(cards.Length>0) Update(peer,cards,tableTitle);
     }
-    internal void Open(int? inputNumber=null)
+    internal void Open(int? inputNumber=null,string? ticket=null)
     {
         Tick();
         if(cards.Length==0 || peer==null || IsOpen) return;
-        int index=inputNumber is int number?Array.FindIndex(cards,c=>c.InputNumber==number):0;
+        int index=inputNumber is int number?Array.FindIndex(cards,c=>c.InputNumber==number &&
+            (ticket==null || ticket==c.Ticket)):0;
         if(index<0) return;
         Visibility=Visibility.Visible;
         FillQueue();
@@ -134,7 +135,8 @@ public partial class ApprovalPanel : UserControl
         Remaining.Text=$"剩余 {(card.ExpiresAt-Now+999)/1000} 秒";
         ContentArea.Visibility=Visibility.Visible;
         Sheet.ScrollToTop();
-        EscalationNotice.Visibility=card.MayDecide && card.Escalated?Visibility.Visible:Visibility.Collapsed;
+        EscalationNotice.Text=card.MayLocate?"申请沙箱外执行　·　请在原窗口核对":"沙箱外执行　·　仅本次命令";
+        EscalationNotice.Visibility=(card.MayDecide || card.MayLocate) && card.Escalated?Visibility.Visible:Visibility.Collapsed;
         ShowActions(card);
         Notice.Text=card.MayLocate?"请在原窗口处理。定位会切换到对应的反重力会话，不会授权任何操作。":
             !card.MayDecide?"请在原窗口核对并处理，圆桌无法代为提交本次选择。":card.Harness=="agy"?

@@ -104,15 +104,19 @@ function worker() {
   const exe = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
   const child = spawn(exe, ['-NoProfile','-NonInteractive','-File',script],
     { windowsHide:true, stdio:['pipe','pipe','pipe'] });
+  let diagnostic;
   createInterface({input:child.stderr}).on('line', line => {
-    if (/^review-[a-z]{1,16}$/.test(line)) console.warn('[desktop]', line);
+    if (/^review-[a-z]{1,16}$/.test(line)) {
+      diagnostic=line.slice(7);
+      console.warn('[desktop]', line);
+    }
   });
   const done = new Promise(resolve => {
     child.once('error', () => resolve(false));
     child.once('close', code => resolve(code === 0));
   });
   child.stdin.on('error', () => child.kill());
-  return {child,done};
+  return {child,done,diagnostic:()=>diagnostic};
 }
 
 // The only navigation request carries a conversation id and no decision.
@@ -136,7 +140,7 @@ async function locateDesktop({id}, signal) {
 
 // Observing and deciding must never bring a window forward.
 async function openDesktop(req, signal) {
-  const {child,done} = worker();
+  const {child,done,diagnostic} = worker();
   const timeout = setTimeout(() => child.kill(), 18000);
   let released;
   const abort = () => { void release(); };
@@ -157,7 +161,10 @@ async function openDesktop(req, signal) {
     signal.removeEventListener('abort', abort);
     return {key,release,alive:()=>!released && child.exitCode === null && child.signalCode === null};
   } catch (error) {
+    // stderr and stdout are independent pipes. Read the reason only after
+    // close, never put raw UI text or exception details on a desk card.
     await release();
+    if (diagnostic()) throw Object.assign(Error('Desktop probe failed'),{reviewCode:diagnostic()});
     throw error;
   } finally { clearTimeout(timeout); }
 }
@@ -188,10 +195,12 @@ const uncertain = '无法核实审批是否提交，已作废本次决定。请�
 
 // Keep the original command private to the live task. The desk is responsible
 // for masking its own task token and refusing unrenderable or sensitive text.
+const supportedArgs = new Set(['CommandLine','Cwd','BypassSandbox','WaitMsBeforeAsync','toolSummary']);
 function candidate(item, call) {
   if (typeof call.args?.CommandLine !== 'string' ||
-      (call.args.Cwd != null && typeof call.args.Cwd !== 'string') ||
-      Object.keys(call.args).some(k => /^(?:cwd|commandline)$/i.test(k) && k !== 'Cwd' && k !== 'CommandLine'))
+      ('Cwd' in call.args && typeof call.args.Cwd !== 'string') ||
+      ('BypassSandbox' in call.args && !['true','false'].includes(call.args.BypassSandbox)) ||
+      Object.keys(call.args).some(k => !supportedArgs.has(k)))
     throw Error('Unsupported arguments');
   const command = JSON.parse(call.args.CommandLine);
   const cwd = call.args.Cwd == null ? item.cwd : JSON.parse(call.args.Cwd);
@@ -206,10 +215,13 @@ function candidate(item, call) {
 // display hint and is omitted if native evidence does not corroborate it.
 function pendingOperation(item, call, detail) {
   const tool = call.name ?? 'run_command';
+  // The brief native log uses JSON-encoded arguments. Bind the requested
+  // scope to both the decision and the locate-only card. matches() pins all args.
+  const scope = tool === 'run_command' && call.args?.BypassSandbox === 'true' ? {escalated:true} : {};
   if (tool === 'run_command' && field(detail,4) === 9) {
     try {
       const cmd = candidate(item,call);
-      if (detail.includes(Buffer.from(cmd.command))) return {...cmd,tool};
+      if (detail.includes(Buffer.from(cmd.command))) return {...cmd,tool,...scope};
     } catch { /* Unsupported commands are native-only. */ }
   }
   let filePath;
@@ -221,7 +233,7 @@ function pendingOperation(item, call, detail) {
           !/[\p{C}\p{Zl}\p{Zp}]/u.test(value) && detail.includes(Buffer.from(value))) filePath = value;
     } catch { /* No trustworthy path to display. */ }
   }
-  return {step:call.step,user:call.user,tool,filePath};
+  return {step:call.step,user:call.user,tool,filePath,...scope};
 }
 
 // One explicit decision per native step. The bridge keeps reading turn
@@ -285,7 +297,7 @@ export class DesktopReview {
     });
   }
 
-  async locate(card) {
+  async locate(card,reviewCode) {
     if (windowOwner === card) windowOwner = null;
     if (!this.ui.locate || !this.reviews.native) {
       this.reviews.manual(manual);
@@ -297,7 +309,8 @@ export class DesktopReview {
     };
     if (!valid()) return false;
     const {signal} = card.ctrl;
-    const action = await this.reviews.native({tool:card.tool,filePath:card.filePath},{valid,signal});
+    const action = await this.reviews.native({tool:card.tool,filePath:card.filePath,
+      escalated:card.escalated,reviewCode},{valid,signal});
     if (action !== 'locate' || !valid()) return false;
     if (windowOwner) {
       this.reviews.manual('另一席正在核对窗口，请在反重力原窗口处理。');
@@ -330,14 +343,15 @@ export class DesktopReview {
         return;
       }
       try { card.lease = await this.ui.open(req, ctrl.signal); }
-      catch {
-        if (!await this.locate(card) || !permitted()) return;
+      catch (error) {
+        if (!await this.locate(card,error?.reviewCode ?? 'probe') || !permitted()) return;
         // User-initiated navigation is not consent. Recheck the same
         // operation, acquire a new lease, then offer a fresh decision.
         card.lease = await this.ui.open(req, ctrl.signal);
       }
       if (!valid()) throw Error('Stale prompt');
-      const action = await this.reviews.offer({command,cwd,tool:'run_command'}, {valid,signal:ctrl.signal});
+      const action = await this.reviews.offer({command,cwd,tool:'run_command',
+        ...(card.escalated?{escalated:true}:{})}, {valid,signal:ctrl.signal});
       if (action == null) return;
       if (!['allow','deny'].includes(action) || !valid()) throw Error('Stale decision');
       card.submitting = true;

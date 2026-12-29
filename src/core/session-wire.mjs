@@ -4,18 +4,35 @@ import path from 'node:path';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { desktopIndex } from './relay/index.mjs';
-import { DesktopBridge, snapshot, readTurn, verified } from './relay/agy-desktop.mjs';
+import { DesktopBridge, snapshot, readTurn, desktopEvidence, verified } from './relay/agy-desktop.mjs';
 import { findCodex, codexIndex, pinCodex, resumeCodex, codexReceipt, codexHookTurn, queueCodex, checkQueueSupport } from './codex-session.mjs';
 import {hookAdapters,promptProof,turnProof} from './task-hook.mjs';
-import { check } from './errors.mjs';
+import { check,quotaCode } from './errors.mjs';
+import {armParticipant} from './participant.mjs';
 
 export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const identity = s => digest([s.harness,s.source,s.id,s.cwd,s.originFile ?? s.file]);
-export const problem = e => e instanceof SyntaxError || (e.code && e.code!=='INVALID') ?
+export const problem = e => quotaCode(e.code)?'服务商报告额度耗尽，请核对原窗口。':
+  e.code==='PLAN_STOP'?'协作已暂停或到期，未投递、未扣次。':e instanceof SyntaxError || (e.code && e.code!=='INVALID') ?
   '本机记录或接入文件不可用，请检查安装目录和会话状态。' : e.message;
 
 function desktopPin({size,step,ino,birthtimeMs,anchor}) {
   return {size,step,ino,birthtimeMs,anchor:digest(anchor)};
+}
+
+// A failed bridge operation retains its original pending ticket. This read
+// only refines the stop reason and can never accept a reply or grant a retry.
+export function desktopQuota(cfg,{item,pin,prompt}) {
+  const base=snapshot(cfg,item.id,{through:pin.size});
+  if(digest(desktopPin(base))!==digest(pin))return false;
+  const {rows}=desktopEvidence(base);
+  const first=rows[0],last=rows.at(-1);
+  return first?.source==='USER_EXPLICIT' && first.type==='USER_INPUT' && first.status==='DONE' &&
+    first.content?.replace(/\r\n/g,'\n').split('\n<ADDITIONAL_METADATA>')[0]===
+      '<USER_REQUEST>\n'+prompt.replace(/\r\n/g,'\n')+'\n</USER_REQUEST>' &&
+    !rows.slice(1).some(r=>r.type==='USER_INPUT') &&
+    last.source==='SYSTEM' && last.type==='ERROR_MESSAGE' && last.status==='DONE' &&
+    [last.error_code,last.error?.code,last.error?.reason].some(quotaCode);
 }
 
 // Only adapters with a complete native send/recovery path are selectable.
@@ -68,17 +85,17 @@ const adapters = new Map([
       const base=snapshot(w.cfg,s.id,{allowBusy});
       return base===null?null:desktopPin(base);
     },
-    receipt(w,{item,pin,prompt}) {
+    receipt(w,{item,pin,prompt,participant}) {
       const base=snapshot(w.cfg,item.id,{through:pin.size});
       check(digest(desktopPin(base))===digest(pin),'反重力原会话历史已变化，请核对。');
-      return readTurn(base,prompt);
+      return readTurn(base,prompt,participant?.expected);
     },
     blocked:(w,s)=>fs.existsSync(path.join(w.cfg.dataDir,'desktop-pending',s.id+'.json')),
-    send:(w,job,signal,activity,deliver,reviews)=>w.sendDesktop(job,signal,activity,deliver,reviews),
-    async recover(w,{item,peer,messageId},signal,deliver) {
+    send:(w,job,signal,activity,deliver,reviews,ready)=>w.sendDesktop(job,signal,activity,deliver,reviews,ready),
+    async recover(w,{item,peer,messageId,participant},signal,deliver) {
       const cfg=w.scoped(peer,item);
       check(w.bridge.reservation(cfg,peer,item)===digest([peer,messageId]),'没有匹配该发言的桌面回执。');
-      const ok=await w.bridge.recover(cfg,peer,item,()=>!signal.aborted,deliver,w.options.timing?.stableMs);
+      const ok=await w.bridge.recover(cfg,peer,item,()=>!signal.aborted,deliver,w.options.timing?.stableMs,participant?.expected);
       check(ok,'该投递已经核对，未重发。');
     }
   }],
@@ -105,6 +122,7 @@ export class SessionWire {
   last = 0;
   constructor(dir, options={}) {
     this.options = options;
+    this.participantDir=path.join(dir,'participant');
     this.cfg = { dataDir:dir, enabled:true, desktopBrainDir:options.brain ||
       path.join(os.homedir(),'.gemini','antigravity','brain') };
     this.home = options.home || process.env.CODEX_HOME || path.join(os.homedir(),'.codex');
@@ -243,7 +261,7 @@ export class SessionWire {
       this.#dispatches[0]?.ready.resolve();
     }
   }
-  async sendDesktop({item,pin,peer,prompt,messageId},signal,activity,deliver,reviews) {
+  async sendDesktop({item,pin,peer,prompt,messageId,participant},signal,activity,deliver,reviews,ready) {
     signal.throwIfAborted();
     check(this.connected,'反重力 Sidecar 离线，未发送。');
     const slot={grant:this.grant(peer,item),server:this.server,ready:Promise.withResolvers()};
@@ -257,10 +275,11 @@ export class SessionWire {
       }
       check(this.server===slot.server && this.connected,'反重力 Sidecar 已断开，未发送。');
       check(digest(this.pin(item))===digest(pin),'等待投递时原会话已变化，请重新预览。');
+      ready?.();
       this.publish(slot.grant);
       slot.published=true;
       await this.bridge.run(this.scoped(peer,item),peer,item,prompt,()=>!signal.aborted && slot.server===this.server,
-        {...this.options.timing,messageId,activity,deliver,reviews,
+        {...this.options.timing,messageId,activity,deliver,reviews,participantHash:participant?.expected,
           checkBase:base=>check(digest(desktopPin(base))===digest(pin),'桌面会话已变化，请核对后再发。')});
     } finally {
       signal.removeEventListener('abort',slot.ready.resolve);
@@ -270,10 +289,23 @@ export class SessionWire {
   blocked(s) {
     return adapter(s).blocked?.(this,s) ?? false;
   }
-  async send(job,signal,activity,deliver,reviews) {
+  async send(job,signal,activity,deliver,reviews,ready) {
     const a=adapter(job.item);
     check(job.route===a.route(job.pin),'投递方式未经确认。');
-    await a.send(this,job,signal,activity,deliver,reviews);
+    const finish=armParticipant(this.participantDir,job);
+    let delivered=false;
+    try {
+      await a.send(this,job,signal,activity,deliver,reviews,ready);
+      delivered=true;
+    } catch(e) {
+      if(!signal.aborted && e.code!=='PLAN_STOP' && job.item.harness==='agy' && (job.work?.coopId||job.kind==='meetingReply')) {
+        let exhausted;
+        try {exhausted=desktopQuota(this.cfg,job);}
+        catch {throw new Error(problem(e)+' 无法核实原生额度状态，请核对原窗口。');}
+        check(!exhausted,'反重力报告额度耗尽。','quota_exhausted');
+      }
+      throw e;
+    } finally {finish?.(delivered);}
   }
   async recover(job,signal,deliver) {
     await adapter(job.item).recover(this,job,signal,deliver);

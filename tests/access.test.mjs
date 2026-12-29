@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { codexMeetingTrust } from '../src/core/hook-setup.mjs';
 import { pathToFileURL } from 'node:url';
 import { LocalAccess, findAntigravity } from '../src/core/access.mjs';
 import { findCodex } from '../src/core/codex-session.mjs';
@@ -40,6 +42,58 @@ function fixture(t) {
   t.after(()=>{ wire.close();fs.rmSync(home,{recursive:true,force:true,maxRetries:5}); });
   return {home,base,dir,app,codex,env,config,original,rounds,wire,command,access,preview,apply};
 }
+
+test('Codex 短会只查原目录的 hooks/list，按配置来源、命令和本次审批范围核实',async t=>{
+  const {base:cwd,codex:exe,env}=fixture(t);
+  const hook={command:'测试命令',configFile:join(cwd,'hooks.json')};
+  const opts={exe,cwd,env,hook};
+  const entry={handlerType:'command',command:hook.command,sourcePath:hook.configFile,
+    enabled:true,trustStatus:'trusted',async:false,matcher:null};
+  const hooks=['preToolUse','postToolUse','stop','permissionRequest'].map(eventName=>({...entry,eventName,
+    matcher:eventName==='permissionRequest'?'^Bash$':null}));
+  const row={cwd,hooks,errors:[],warnings:[]};
+  const launch=reply=>(file,args,options)=>{
+    assert.equal(file,exe);
+    assert.equal(options.cwd,cwd);
+    assert.deepEqual(args,['app-server','--stdio','-c','analytics.enabled=false']);
+    const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough()});
+    const messages=[];
+    child.stdin.on('data',data=>{
+      const req=JSON.parse(data);
+      messages.push(req.method);
+      queueMicrotask(()=>{
+        if(req.method==='initialize') child.stdout.write(JSON.stringify({id:req.id,result:{}})+'\n');
+        if(req.method!=='hooks/list') return;
+        assert.deepEqual(messages,['initialize','initialized','hooks/list']);
+        assert.deepEqual(req.params,{cwds:[cwd]});
+        if(reply===undefined) return;
+        const bytes=Buffer.from(JSON.stringify({id:req.id,...reply})+'\n');
+        const i=bytes.indexOf('测试');
+        child.stdout.write(bytes.subarray(0,i+1));
+        child.stdout.write(bytes.subarray(i+1));
+      });
+    });
+    child.stdin.once('finish',()=>child.emit('close'));
+    return child;
+  };
+  const probe=(approval=false,rows=[row])=>codexMeetingTrust({...opts,approval},launch({result:{data:rows}}));
+  hooks.push({...hooks[0],command:'unrelated',trustStatus:'untrusted'},
+    {...hooks[0],sourcePath:join(cwd,'other','hooks.json'),enabled:false});
+  hooks[3].trustStatus='modified';
+  assert.deepEqual(await probe(),{status:'trusted'});
+  assert.deepEqual(await probe(true),{status:'blocked',blocked:['PermissionRequest']});
+  hooks[0].trustStatus='untrusted';
+  hooks[1].enabled=false;
+  assert.deepEqual(await probe(),{status:'blocked',blocked:['PreToolUse','PostToolUse']});
+  assert.deepEqual(await probe(false,[{...row,cwd:join(cwd,'other')}]),{status:'unknown'});
+  hooks[0].trustStatus='managed';
+  hooks[1].enabled=true;
+  assert.equal((await probe()).status,'trusted');
+  hooks[0].command='another';
+  assert.equal((await probe()).status,'unknown');
+  for(const reply of [undefined,{error:{message:'internal'}},{result:{data:[]}}])
+    assert.deepEqual(await codexMeetingTrust(opts,launch(reply),50),{status:'unknown'});
+});
 
 test('只读发现默认程序和非常规 npm 布局，不启动候选程序或生成路径设置',t=>{
   const f=fixture(t);

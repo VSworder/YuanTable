@@ -113,6 +113,8 @@ test('暂停和核对失败都不会顺手补发插话，重启只核对原回�
 test('自动接话耗尽后保留原预算，切桌重开不刷新，续聊需逐批确认',async t=>{
   const {cmd,calls,queue,send,status,restart}=fixture(t);
   send(cmd('preview',{chat:[part('有限预算')],strategy:'auto',limit:2}));
+  assert.match(calls[0].prompt,/普通闲聊直接回答/);
+  assert.doesNotMatch(calls[0].prompt,/【议】|【留题】/);
   queue([part('已确认插话')]);
   calls[0].answer();
   await tick();

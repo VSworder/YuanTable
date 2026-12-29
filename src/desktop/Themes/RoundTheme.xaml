@@ -1,0 +1,339 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- YuanTable dark design tokens aligned with the interactive UX prototype -->
+  <SolidColorBrush x:Key="RoundBg" Color="#14191E"/>
+  <SolidColorBrush x:Key="RoundRail" Color="#10151A"/>
+  <SolidColorBrush x:Key="RoundBar" Color="#1B2127"/>
+  <SolidColorBrush x:Key="RoundFeed" Color="#191F25"/>
+  <SolidColorBrush x:Key="RoundPanel" Color="#1D2329"/>
+  <SolidColorBrush x:Key="RoundPanelAlt" Color="#212830"/>
+  <SolidColorBrush x:Key="RoundInput" Color="#222A31"/>
+  <SolidColorBrush x:Key="RoundButtonBg" Color="#2C343C"/>
+  <SolidColorBrush x:Key="RoundButtonHover" Color="#36414B"/>
+  <SolidColorBrush x:Key="RoundStroke" Color="#323B43"/>
+  <SolidColorBrush x:Key="RoundStrokeStrong" Color="#46525D"/>
+  <SolidColorBrush x:Key="RoundInk" Color="#EFF3F5"/>
+  <SolidColorBrush x:Key="RoundInkSoft" Color="#C9D3DB"/>
+  <SolidColorBrush x:Key="RoundMuted" Color="#93A2B0"/>
+  <SolidColorBrush x:Key="RoundMint" Color="#56D8CB"/>
+  <SolidColorBrush x:Key="RoundMintDim" Color="#2456D8CB"/>
+  <SolidColorBrush x:Key="RoundMintInk" Color="#092521"/>
+  <SolidColorBrush x:Key="RoundAmber" Color="#F0B86E"/>
+  <SolidColorBrush x:Key="RoundAmberDim" Color="#24F0B86E"/>
+  <SolidColorBrush x:Key="RoundAmberBorder" Color="#C48A3E"/>
+  <SolidColorBrush x:Key="RoundDanger" Color="#E57373"/>
+  <SolidColorBrush x:Key="RoundDangerDim" Color="#26E57373"/>
+  <SolidColorBrush x:Key="RoundOk" Color="#6FD09C"/>
+  <SolidColorBrush x:Key="RoundOkDim" Color="#246FD09C"/>
+
+  <!-- Shared rectangular 1px panel/card surface -->
+  <Style x:Key="RoundSurface" TargetType="Border">
+    <Setter Property="Background" Value="{StaticResource RoundPanel}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundStroke}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+  </Style>
+
+  <!-- Compact semantic badge container -->
+  <Style x:Key="RoundBadge" TargetType="Border">
+    <Setter Property="Background" Value="{StaticResource RoundBg}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundStrokeStrong}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Padding" Value="6,1"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+  </Style>
+
+  <!-- Far-left narrow navigation rail button -->
+  <Style x:Key="RoundRailButton" TargetType="Button">
+    <Setter Property="MinWidth" Value="42"/>
+    <Setter Property="MinHeight" Value="42"/>
+    <Setter Property="Padding" Value="3,4"/>
+    <Setter Property="FontSize" Value="10.5"/>
+    <Setter Property="Foreground" Value="{StaticResource RoundMuted}"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Frame"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  Padding="{TemplateBinding Padding}"
+                  SnapsToDevicePixels="True">
+            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              RecognizesAccessKey="True"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.74"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.42"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Foreground" Value="{StaticResource RoundInk}"/>
+        <Setter Property="Background" Value="#1C232B"/>
+        <Setter Property="BorderBrush" Value="{StaticResource RoundStroke}"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="RoundRailButtonActive" TargetType="Button" BasedOn="{StaticResource RoundRailButton}">
+    <Setter Property="Foreground" Value="{StaticResource RoundMint}"/>
+    <Setter Property="Background" Value="{StaticResource RoundMintDim}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Foreground" Value="{StaticResource RoundMint}"/>
+        <Setter Property="Background" Value="#3356D8CB"/>
+        <Setter Property="BorderBrush" Value="#8AEBE0"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <!-- Topbar / secondary toolbar button -->
+  <Style x:Key="RoundToolbarButton" TargetType="Button">
+    <Setter Property="MinWidth" Value="30"/>
+    <Setter Property="Height" Value="30"/>
+    <Setter Property="Padding" Value="10,0"/>
+    <Setter Property="FontSize" Value="12.5"/>
+    <Setter Property="Foreground" Value="{StaticResource RoundInkSoft}"/>
+    <Setter Property="Background" Value="{StaticResource RoundButtonBg}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundStrokeStrong}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Frame"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  Padding="{TemplateBinding Padding}"
+                  SnapsToDevicePixels="True">
+            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              RecognizesAccessKey="True"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.74"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.42"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Foreground" Value="{StaticResource RoundInk}"/>
+        <Setter Property="Background" Value="{StaticResource RoundButtonHover}"/>
+        <Setter Property="BorderBrush" Value="#D1FFFB"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <!-- Primary mint action button -->
+  <Style x:Key="RoundPrimaryButton" TargetType="Button">
+    <Setter Property="Height" Value="32"/>
+    <Setter Property="Padding" Value="14,0"/>
+    <Setter Property="FontSize" Value="12.5"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Foreground" Value="{StaticResource RoundMintInk}"/>
+    <Setter Property="Background" Value="{StaticResource RoundMint}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Frame"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  Padding="{TemplateBinding Padding}"
+                  SnapsToDevicePixels="True">
+            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              RecognizesAccessKey="True"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Frame" Property="BorderBrush" Value="White"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.76"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.42"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Background" Value="#6EE2D6"/>
+        <Setter Property="BorderBrush" Value="#D1FFFB"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <!-- Companion directive / danger / pill / mode-tab / input styles -->
+  <Style x:Key="RoundAmberButton" TargetType="Button" BasedOn="{StaticResource RoundPrimaryButton}">
+    <Setter Property="Foreground" Value="#241706"/>
+    <Setter Property="Background" Value="{StaticResource RoundAmber}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundAmber}"/>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Background" Value="#F5C789"/>
+        <Setter Property="BorderBrush" Value="#FFE3B8"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="RoundDangerButton" TargetType="Button" BasedOn="{StaticResource RoundToolbarButton}">
+    <Setter Property="Foreground" Value="#FFB4B4"/>
+    <Setter Property="Background" Value="{StaticResource RoundDangerDim}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundDanger}"/>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Foreground" Value="White"/>
+        <Setter Property="Background" Value="#47E57373"/>
+        <Setter Property="BorderBrush" Value="#FF9E9E"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="RoundPillButton" TargetType="Button" BasedOn="{StaticResource RoundToolbarButton}">
+    <Setter Property="Height" Value="28"/>
+    <Setter Property="Padding" Value="9,0"/>
+    <Setter Property="FontSize" Value="11.5"/>
+    <Setter Property="Background" Value="{StaticResource RoundInput}"/>
+  </Style>
+
+  <Style x:Key="RoundModeTabButton" TargetType="Button">
+    <Setter Property="Height" Value="28"/>
+    <Setter Property="Padding" Value="11,0"/>
+    <Setter Property="FontSize" Value="12"/>
+    <Setter Property="Foreground" Value="{StaticResource RoundMuted}"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="0,0,0,2"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Tab"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  Padding="{TemplateBinding Padding}"
+                  SnapsToDevicePixels="True">
+            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              RecognizesAccessKey="True"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Tab" Property="Background" Value="#2A3C42"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="Tab" Property="Opacity" Value="0.76"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Tab" Property="Opacity" Value="0.5"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Foreground" Value="{StaticResource RoundInk}"/>
+        <Setter Property="Background" Value="#232B33"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="RoundModeTabActiveButton" TargetType="Button" BasedOn="{StaticResource RoundModeTabButton}">
+    <Setter Property="Foreground" Value="{StaticResource RoundMint}"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Background" Value="{StaticResource RoundMintDim}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+    <Style.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter Property="Foreground" Value="{StaticResource RoundMint}"/>
+        <Setter Property="Background" Value="#3356D8CB"/>
+      </Trigger>
+    </Style.Triggers>
+  </Style>
+
+  <Style x:Key="RoundTextBox" TargetType="TextBox">
+    <Setter Property="Background" Value="{StaticResource RoundInput}"/>
+    <Setter Property="Foreground" Value="{StaticResource RoundInk}"/>
+    <Setter Property="BorderBrush" Value="{StaticResource RoundStrokeStrong}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="CaretBrush" Value="{StaticResource RoundMint}"/>
+    <Setter Property="SelectionBrush" Value="#398E90"/>
+    <Setter Property="Padding" Value="10,7"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="Frame"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  SnapsToDevicePixels="True">
+            <ScrollViewer x:Name="PART_ContentHost" Focusable="False"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Frame" Property="Opacity" Value="0.55"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+</ResourceDictionary>

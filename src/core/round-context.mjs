@@ -69,6 +69,12 @@ function focus(t,key,scope,waiting) {
 
 export function contextFor(t,key,scope) {
   const waiting=unread(t,key);
+  if(scope.only) {
+    const n=scope.only.at(-1);
+    check(scope.only.every(i=>publicSource(t,i)) && t.posts[n-1].kind==='decision' &&
+      t.posts[n-1].author==='user','决定或引用已变化，请重新核对传达内容。');
+    return materialRows(t,waiting,new Set(scope.only));
+  }
   const history=waiting.filter(n=>n<=scope.previous);
   if(scope.history==='recent') scope.recent[key]??=history.slice(-8);
   const selected=scope.history==='all'?history:
@@ -84,6 +90,10 @@ export function contextFor(t,key,scope) {
     if(p.author==='user' && included.has(n)) for(const q of p.quotes??(p.quote?[p.quote]:[]))
       if(q<n && publicSource(t,q)) included.add(q);
   }
+  return materialRows(t,waiting,included);
+}
+
+function materialRows(t,waiting,included) {
   const materials=[...included].sort((a,b)=>a-b).map(number=>{
     const p=t.posts[number-1];
     return {number,来源:p.kind==='decision'?'用户决定':p.author==='user'?'用户':p.originalSpeaker??t.names[p.author],
@@ -122,14 +132,16 @@ export function minutes(t) {
   let group;
   for(const [i,p] of t.posts.entries()) {
     if(p.withdrawn || p.private) continue;
-    if(p.author==='user' && !['interjection','decision'].includes(p.kind)) {
-      group={number:i+1,question:p.text,entries:[]};
+    if(p.kind==='meetingQuestion' || p.author==='user' && (!['interjection','decision'].includes(p.kind) || p.announced && !group)) {
+      const source=p.kind==='meetingQuestion'?(p.originalSpeaker??t.names[p.author])+' · 短会提问\n':'';
+      group={number:i+1,question:source+p.text,entries:[]};
       groups.push(group);
       continue;
     }
     if(!group) continue;
     const speaker=p.author==='user'?'用户':p.originalSpeaker??t.names[p.author];
-    const label={proposal:'提案',response:'回应',closing:'收尾',interjection:'补充',followup:'追问',decision:'用户决定',chat:'闲聊'}[p.kind]??'发言';
+    const label={proposal:'提案',response:'回应',closing:'收尾',interjection:'补充',followup:'追问',decision:'用户决定',
+      meetingReply:'短会意见',decisionReply:'决定回应',chat:'闲聊'}[p.kind]??'发言';
     // Keep exact snippets and their source. Unstructured replies stay unclassified.
     const sections=p.kind==='closing'?[...p.text.matchAll(/^【(共识|分歧|待办|待定)】[ \t]*/gm)]:[];
     const add=(label,text)=>group.entries.push({number:i+1,speaker,label,text:text.trim()});

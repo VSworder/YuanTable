@@ -6,6 +6,7 @@ import {once} from 'node:events';
 import {check} from './errors.mjs';
 import {marker,markerLimit,hookSeat,hookTranscript,pipePath,approvalDetails} from './task-hook.mjs';
 import {inspectEdit} from './edit-hook.mjs';
+import {cliDigest,openExchange,exchangeRootId} from './yt.mjs';
 import {writerRoot} from './round-executions.mjs';
 
 const advisoryKinds=['board','cycle','reading'];
@@ -50,6 +51,10 @@ class TaskListener {
     let until=0;
     for(const task of this.seats.values()) until=Math.max(until,task.until);
     const guarded=[...this.seats].filter(([,task])=>task.edit).map(([key])=>key);
+    const meetings=[...this.seats].filter(([,task])=>task.meeting).map(([key])=>key);
+    const localMeetings=[...this.owners].filter(h=>h.meeting?.grant.codexHost).map(h=>cliDigest(h.meeting.token));
+    const editRoutes=Object.fromEntries([...new Set(this.seats.values())].filter(h=>h.edit?.token)
+      .map(h=>[cliDigest(h.edit.token),h.localEdit?'temp':'pipe']));
     const approvals=Object.fromEntries([...this.seats].filter(([key,task])=>task.approval && task.approvalSeats.has(key))
       .map(([key,task])=>[key,task.approval]));
     // A fresh nonce only while a correction is pending. Never put the
@@ -58,7 +63,10 @@ class TaskListener {
       .map(([key,task])=>[key,task.steerKey]));
     const registration=JSON.stringify({seat,aliases:aliases.length?aliases:undefined,token:this.token,until,
       guarded:guarded.length?guarded:undefined,approvals:Object.keys(approvals).length?approvals:undefined,
-      steering:Object.keys(steering).length?steering:undefined});
+      steering:Object.keys(steering).length?steering:undefined,meetings:meetings.length?meetings:undefined,
+      localMeetings:localMeetings.length?localMeetings:undefined,
+      tempId:localMeetings.length || Object.values(editRoutes).includes('temp')?exchangeRootId():undefined,
+      editRoutes:guarded.length?editRoutes:undefined});
     if(registration.length>markerLimit) throw Error('registration too large');
     const tmp=this.file+'.'+this.token+'.tmp';
     try {
@@ -111,11 +119,25 @@ class TaskListener {
       try { event=JSON.parse(line); }
       catch { return socket.end(); }
       if(event?.cli) {
+        if(event.op==='meet' || event.op==='result') {
+          const task=[...this.owners].find(h=>h.meeting && h.meeting.token===event.cli);
+          if(!task?.active || task.problem || task.meeting.grant.codexHost)
+            return socket.end(JSON.stringify({ok:false,error:'本任务未获短会授权，或任务已结束。'}));
+          const peer=new AbortController();
+          socket.once('close',()=>peer.abort());
+          socket.once('end',()=>peer.abort());
+          socket.setTimeout(98000);
+          socket.resume();
+          const finish=r=>{if(!socket.destroyed && !socket.writableEnded) socket.end(JSON.stringify(r));};
+          task.meeting.command(event.op,event.files,peer.signal).then(result=>finish({ok:true,...result}),
+            e=>finish({ok:false,error:e.code==='INVALID'?e.message:'短会未能核实，请回圆桌检查。不要自动重试。'}));
+          return;
+        }
         // A separate, single-task capability is in the approved prompt.
         // The shared marker alone grants no edit operations.
         const task=[...this.owners].find(h=>h.edit && h.edit.token===event.cli);
         try {
-          check(task?.active && task.edit.bound && !task.problem,
+          check(task?.active && !task.localEdit && task.edit.bound && !task.problem,
             '本轮写前钩子尚未就绪，或任务已结束。请核对接入与轮次，勿直接写入。');
           const result=task.edit.command(event.op,event.files);
           return socket.end(JSON.stringify({ok:true,...result}));
@@ -142,6 +164,12 @@ class TaskListener {
       }
       if(event.edit) {
         try {
+          const authorize=()=>{
+            if(!event.edit.meeting) return;
+            check(task.meeting && event.edit.op==='cli' && event.stop===false,'本任务未获短会授权。');
+            task.meeting.authorize(event.edit.meeting,event.proof);
+          };
+          if(!task.edit) authorize();
           if(!task.edit) return socket.end('ok');
           check(task.active && !task.problem,'协作编辑登记已失效，请核对圆桌。');
           // A different native turn is private. Before the first Codex
@@ -160,6 +188,8 @@ class TaskListener {
           check(task.steerStatus!=='pending' && !task.steerUncertain,
             '本任务转向尚未确认，请核对原窗口的新指令后再操作。');
           task.edit.guard(event.edit);
+          authorize();
+          if(task.localEdit && event.edit.op==='cli' && !event.edit.meeting) task.authorizeEdit(event);
           if(event.edit.op==='cli' && !task.edit.bound) {
             task.edit.bound=true;
             task.notify();
@@ -178,12 +208,13 @@ class TaskListener {
   }
 }
 
-// No listener for normal chat, consultations or receipt recovery. Nothing
-// here can run a tool, debit a budget, or count as a native reply.
+// No listener for normal chat, guest seats or receipt recovery. The
+// optional meeting CLI is available only on its pre-authorized host task.
 export class TaskNotices {
   advisoryCount=0;
   nextAdvisory=0;
   #steering;
+  #editChannel;
   constructor(dir,job,until,signal,verify,notify,edit,reviews) {
     this.edit=edit;
     if(reviews && job.item.harness==='codex' && job.route==='queue') {
@@ -206,6 +237,33 @@ export class TaskNotices {
   get active() {
     return this.listening && !this.signal.aborted && !this.stopped && Date.now()<this.until;
   }
+  get localEdit() {return !!this.edit && this.job.item.harness==='codex';}
+  #cancelEdit() {
+    this.#editChannel?.close();
+    this.#editChannel=undefined;
+  }
+  // Only the verified native checkpoint may open one exchange. Recheck at
+  // receipt: a redirect, Stop or a new native turn can occur after the hook.
+  authorizeEdit({edit:{editKey,stamp},proof,stop}) {
+    const {token}=this.edit;
+    check(stop===false && token && editKey===cliDigest(token) && typeof stamp==='string' &&
+      /^[a-f0-9]{64}$/.test(stamp) && this.edit.proof===proof && this.verify(this.job,proof),
+      '无法核实协作命令的任务、写前钩子或原会话轮次。');
+    this.#cancelEdit();
+    const grant={stamp,proof,limit:Date.now()+120000};
+    const until=Math.min(this.until,grant.limit);
+    try {
+      grant.close=openExchange(token,stamp,until,([op,...args])=>{
+        check(this.#editChannel===grant && !grant.waiting && this.active && !this.problem && this.edit.bound &&
+          this.steerStatus!=='pending' && !this.steerUncertain && this.edit.proof===proof &&
+          this.verify(this.job,proof),'协作编辑已停止或原会话轮次已变化，请回圆桌核对。');
+        return this.edit.command(op,args);
+      },true,'无法核实本次协作编辑，请回圆桌核对，勿重试。');
+      this.#editChannel=grant;
+    } catch {
+      check(false,'无法建立协作编辑加密通道，请核对临时目录，勿提权或重试。');
+    }
+  }
   get steerKey() {
     const s=this.#steering;
     return s && !s.sent && !s.failed?s.key:undefined;
@@ -227,7 +285,7 @@ export class TaskNotices {
     // envelope so a denial cannot turn into a second, unrecognized input.
     check(typeof text==='string' && text.trim() && text.length<=800 &&
       !/[\p{C}\p{Zl}\p{Zp}]|--task\b/iu.test(text) &&
-      !(this.edit?.token && text.includes(this.edit.token)),
+      !(this.edit?.token && text.includes(this.edit.token)) && !(this.meeting?.token && text.includes(this.meeting.token)),
       '转向指令限 1 到 800 个字符的单行文字，不能包含任务凭据或隐藏字符。');
     const previous=this.#steering,oldApproval=this.approval;
     this.#steering={key:randomBytes(16).toString('hex'),text:text.trim()};
@@ -240,6 +298,8 @@ export class TaskNotices {
     }
     // Invalidate any in-flight PermissionRequest. A later request needs a
     // fresh card and cannot reuse an earlier allow result.
+    this.meeting?.cancel();
+    this.#cancelEdit();
     if(this.reviewLife) {
       this.reviewLife.abort();
       this.reviewLife=new AbortController();
@@ -299,6 +359,8 @@ export class TaskNotices {
       this.notify();
       throw Error(this.problem);
     }
+    const grant=this.#editChannel;
+    if(grant?.waiting && !grant.close.reschedule(Math.min(until,grant.limit))) this.#cancelEdit();
   }
   // Verify the queue turn before requesting any command text. A decision
   // only flows back on the same socket. Nothing is persisted or replayed.
@@ -341,11 +403,11 @@ export class TaskNotices {
         this.reviews.manual?.('无法完整核对命令或目录，请在 Codex 原窗口处理。');
         return finish();
       }
-      const op=this.edit && inspectEdit('codex',{tool_name:'Bash',tool_input:{command:details.command},cwd:details.cwd});
+      const op=(this.edit || this.meeting) && inspectEdit('codex',{tool_name:'Bash',tool_input:{command:details.command},cwd:details.cwd});
       const guard=()=>{
         if(this.targetSeats?.has(event.seat))
           check(writerRoot({cwd:details.cwd}).stamp===this.job.writer.stamp,'目标仓库身份已变化。');
-        if(op && op.op!=='read') this.edit.guard({...op,cwd:details.cwd});
+        if(this.edit && op && op.op!=='read') this.edit.guard({...op,cwd:details.cwd});
       };
       const valid=()=>{
         if(!live()) return false;
@@ -357,11 +419,34 @@ export class TaskNotices {
         return finish('deny');
       }
       socket.setTimeout(124000);
+      // Only this exact pre-tool grant follows its approval clock. A different
+      // command or turn must not gain time from an unrelated approval.
+      const grant=op?.op==='cli' && this.#editChannel?.stamp===op.stamp &&
+        this.#editChannel?.proof===event.proof ? this.#editChannel : undefined;
+      if(grant) {
+        if(grant.waiting) return finish('deny');
+        grant.waiting=true;
+        signal.addEventListener('abort',()=>{
+          if(grant.waiting && this.#editChannel===grant) this.#cancelEdit();
+        },{once:true});
+      }
       Promise.resolve().then(()=>signal.aborted?null:this.reviews.offer(details,{signal,valid})).then(choice=>{
         if(!live() || (choice!=='allow' && choice!=='deny')) return finish();
+        // The native pre-tool check may already have run before the card.
+        if(choice==='deny' && op?.meeting) this.meeting?.denyCommand(op.meeting,event.proof);
+        if(choice==='deny' && this.#editChannel && this.#editChannel.stamp===op?.stamp &&
+          this.#editChannel.proof===event.proof) this.#cancelEdit();
         if(choice==='allow') {
-          try { guard(); }
+          try {
+            guard();
+            if(grant) {
+              check(this.#editChannel===grant && grant.close.reschedule(Math.min(this.until,grant.limit)),
+                '本次协作命令的写前检查已过期。');
+              grant.waiting=false;
+            }
+          }
           catch {
+            if(grant && this.#editChannel===grant) this.#cancelEdit();
             this.reviews.manual?.('协作编辑权限已变化，已拒绝本次命令。');
             return finish('deny');
           }
@@ -438,7 +523,7 @@ export class TaskNotices {
         }
         this.approvalSeats=new Set(this.seats);
       }
-      if(this.edit) for(const file of files) this.seats.add(hookTranscript(s.harness,s.id,file));
+      if(this.edit || this.meeting) for(const file of files) this.seats.add(hookTranscript(s.harness,s.id,file));
       listener.bind(this);
       this.listening=true;
       this.onAbort=()=>this.close();
@@ -453,13 +538,14 @@ export class TaskNotices {
     if(this.edit?.proof && this.edit.proof!==event.proof) return '';
     const soon=this.until-Date.now()<=60000;
     const due=!this.sent && !event.initial && (this.waiting || soon);
+    const meeting=!event.initial && !event.stop && !due && !this.problem && this.meeting?.notice;
     // Poll only at existing, verified checkpoints. Leave a pending notice
     // untouched while throttled or when an ordinary reminder has priority.
     const advisory=!event.initial && !event.stop && !due && !this.problem && this.edit?.pollNotice &&
       this.advisoryCount<advisoryLimit && Date.now()>=this.nextAdvisory;
     // The first checkpoint, every actual reminder and Stop require fresh
     // evidence. Other callbacks need not parse the growing native log.
-    if(this.observed && !event.stop && !due && !advisory) return '';
+    if(this.observed && !event.stop && !due && !advisory && !meeting) return '';
     try {
       if(!this.verify(this.job,event.proof)) return '';
     } catch(e) {
@@ -472,6 +558,7 @@ export class TaskNotices {
     this.observed=true;
     if(event.stop) {
       this.stopped=true;
+      this.#cancelEdit();
       this.reviewLife?.abort();
       this.notify();
       return '';
@@ -483,6 +570,10 @@ export class TaskNotices {
       return this.sent;
     }
     if(first) this.notify();
+    if(meeting) {
+      this.meeting.notice=false;
+      return 'meeting';
+    }
     if(advisory) {
       let kind;
       try {kind=this.edit.pollNotice();}
@@ -497,6 +588,7 @@ export class TaskNotices {
   }
   close() {
     this.closed=true;
+    this.#cancelEdit();
     if(this.#steering) this.#steering.text=undefined;
     this.reviewLife?.abort();
     if(this.onAbort) this.signal.removeEventListener('abort',this.onAbort);

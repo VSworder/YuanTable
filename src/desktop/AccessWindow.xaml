@@ -90,6 +90,35 @@
               </WrapPanel>
             </StackPanel>
           </Border>
+          <Border x:Name="PluginPanel" Visibility="Collapsed" Background="{StaticResource Panel}"
+                  BorderBrush="{StaticResource Stroke}" BorderThickness="1" Margin="0,0,0,12" Padding="15,13,15,14">
+            <StackPanel>
+              <TextBlock Text="圆桌插件 · 每个引擎独立设置" Style="{StaticResource EngineTitle}"/>
+              <TextBlock Text="参会规则按需加载。协作执行包含提醒和写前检查。允许圆桌审批后，仍需逐任务开启。反重力的消息接续另需上方组件。"
+                         Foreground="{StaticResource Muted}" Margin="0,7,0,0" TextWrapping="Wrap"/>
+              <ItemsControl x:Name="PluginRows">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <StackPanel Margin="0,14,0,0" IsEnabled="{Binding Ready}">
+                      <TextBlock Text="{Binding Summary}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                      <WrapPanel>
+                        <CheckBox Content="参会规则" IsChecked="{Binding Participant}" Foreground="{StaticResource Ink}" Margin="0,0,18,6"/>
+                        <CheckBox x:Name="ExecutionOption" Content="协作执行" IsChecked="{Binding Execution}" Foreground="{StaticResource Ink}" Margin="0,0,18,6"/>
+                        <CheckBox Content="允许按任务审批" IsChecked="{Binding Approval}" Foreground="{StaticResource Ink}"
+                                  IsEnabled="{Binding IsChecked,ElementName=ExecutionOption}" Margin="0,0,0,6"/>
+                      </WrapPanel>
+                      <WrapPanel>
+                        <Button x:Name="PluginSave" Tag="{Binding Save}" Content="{Binding Label}" Click="ReviewClicked" Margin="0,2,8,0"/>
+                        <Button Tag="{Binding Activate}" Content="完成迁移…" Click="ReviewClicked" Margin="0,2,8,0"
+                                Visibility="{Binding Handover}" IsEnabled="{Binding Observed}"/>
+                        <Button Tag="{Binding Remove}" Content="移除插件…" Click="ReviewClicked" Margin="0,2,0,0" Visibility="{Binding Installed}"/>
+                      </WrapPanel>
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
           <Border x:Name="HookPanel" Visibility="Collapsed" Background="{StaticResource Panel}"
                   BorderBrush="{StaticResource Stroke}" BorderThickness="1" Margin="0,0,0,12" Padding="15,13,15,14">
             <StackPanel>

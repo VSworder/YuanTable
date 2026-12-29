@@ -27,6 +27,10 @@ public partial class RoundView
                 Status.Text="已拒绝会外求助，没有调用模型。";
                 continue;
             }
+            if(dialog.IsMeeting) {
+                if(await PreviewExternalMeeting(desk,helpId,dialog.ProposalText,dialog.RecipientKey)) return;
+                continue;
+            }
             await PreviewWork(new {kind="help",helpId,to=dialog.RecipientKey});
             return;
         }

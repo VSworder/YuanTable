@@ -6,9 +6,9 @@ namespace YuanTable;
 internal partial class RoundHelpWindow : Window
 {
     internal record Inbox(Entry[] Items,int Invalid);
-    internal record Entry(string HelpId,long Created,long Expires,string To,string Text,string Status)
+    internal record Entry(string HelpId,long Created,long Expires,string To,string Text,string Status,bool Meeting=false)
     {
-        public string Label=>ShortId+"　"+(Status switch {
+        public string Label=>(Meeting?"短会  ":"")+ShortId+"　"+(Status switch {
             "pending"=>"待确认","rejected"=>"已拒绝","answered"=>"已收录","expired"=>"已过期",
             "reserved"=>"待核对","uncertain"=>"回执待核对","dismissed"=>"已结束",_=>"状态未知"
         });
@@ -27,6 +27,8 @@ internal partial class RoundHelpWindow : Window
         entry.Expires>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     internal string ProposalId=>Selected!.HelpId;
+    internal bool IsMeeting=>Selected?.Meeting==true;
+    internal string ProposalText=>Selected!.Text;
     internal string RecipientKey=>((TargetSeat)Recipient.SelectedItem).Key;
     internal bool Reject { get; private set; }
     internal bool OpenRequests { get; private set; }
@@ -35,7 +37,7 @@ internal partial class RoundHelpWindow : Window
         InitializeComponent();
         this.continuing=continuing;
         Heading.Text="会外求助　·　"+title;
-        Notice.Text="来源身份未核实，目标名称只是提示。一次只问一个席位，回复留在本桌。"+
+        Notice.Text="来源身份未核实，目标名称只是提示。请核对问题和收件席。外部命令只能查询状态。"+
             (inbox.Invalid>0?$"　{inbox.Invalid} 份异常记录无法读取，未处理。":"");
         Recipient.ItemsSource=seats.Select((seat,i)=>new TargetSeat(seat.Key,
             $"{i+1:00}　{seat.Label} · {seat.Id[^6..]} · {seat.Title.Replace('\r',' ').Replace('\n',' ')}",seat.Detail)).ToArray();
@@ -50,7 +52,7 @@ internal partial class RoundHelpWindow : Window
         Recipient.SelectedIndex=-1;
         Identity.Text="";
         Identity.ToolTip=null;
-        Meta.Text=item==null?"在原会话中提交一次性草案":
+        Meta.Text=item==null?"在原会话中提交草案":
             $"{item.Label}　{item.Time} 提交"+(item.Status=="pending"?$"　{item.Expiry} 到期":"");
         Meta.ToolTip=item?.HelpId;
 #if YUAN_PORTABLE
@@ -63,12 +65,18 @@ internal partial class RoundHelpWindow : Window
         Question.Text=item?.Text??$"""
             {node} tools/yt.mjs ask --to "设计" --text "请评估这份交互方案"
 
+            {node} tools/yt.mjs meet --to "设计和程序" --text "请讨论两种方案的取舍"
+
             使用 status 和返回的完整编号查询状态。新草案在重新打开收件箱时显示。收件箱不自动转发。
             """;
-        Recipient.IsEnabled=Pending;
+        RecipientHint.Text=IsMeeting?"选择最后接收所有意见、作一次归纳的原会话":"由你选择本桌接收席位";
+        Preview.Content=IsMeeting?"选择咨询成员…":"预览一次咨询";
+        Recipient.IsEnabled=Pending && !(IsMeeting && continuing);
         Decline.IsEnabled=Pending;
         Preview.IsEnabled=false;
-        Footer.Text="只发本次问题，不补发旧记录。"+
+        Footer.Text=IsMeeting?(continuing?"本桌有暂停中的讨论，处理后再开启短会。":
+            "新桌仅分享本次问题及短会发言。下一步选咨询成员，再核对名单和调用次数。"):
+            "只发本次问题，不补发旧记录。"+
             (continuing?"占用暂停中讨论的 1 次发言，沿用本轮时限。":"确认后可能消耗一次调用。")+
             "需要文件交付时，请由你另建编号请求。";
     }
@@ -78,7 +86,7 @@ internal partial class RoundHelpWindow : Window
         var seat=Recipient.SelectedItem as TargetSeat;
         Identity.Text=seat?.Detail.Replace('\n',' ')??"";
         Identity.ToolTip=seat?.Detail;
-        Preview.IsEnabled=Pending && seat!=null;
+        Preview.IsEnabled=Pending && Recipient.IsEnabled && seat!=null;
     }
     private void DeclineClicked(object sender,RoutedEventArgs e)
     {
@@ -94,7 +102,7 @@ internal partial class RoundHelpWindow : Window
     }
     private void PreviewClicked(object sender,RoutedEventArgs e)
     {
-        if(Pending && Recipient.SelectedItem!=null) DialogResult=true;
+        if(Pending && Recipient.IsEnabled && Recipient.SelectedItem!=null) DialogResult=true;
         else ShowEntry();
     }
 }

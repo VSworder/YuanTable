@@ -7,7 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {requireEditRepo} from '../src/core/edit-git.mjs';
 import {previewGitBatch,applyGitBatch,checkGitBatch} from '../src/core/batch-git.mjs';
 
-function fixture(t) {
+function fixture(t,{history=false}={}) {
   const parent=path.resolve(import.meta.dirname,'../artifacts/tests');
   fs.mkdirSync(parent,{recursive:true});
   const dir=fs.mkdtempSync(path.join(parent,'batch-git-'));
@@ -34,6 +34,7 @@ function fixture(t) {
   git('config','commit.gpgsign','false');
   git('config','core.autocrlf','false');
   add('A','initial');
+  if(history) {add('pre','one');add('pre','two');}
   const {branch,head,stamp}=requireEditRepo(root),id=randomUUID();
   const batch={id,baseBranch:branch,base:head,stamp,taskBranch:'refs/heads/codex/yt-task-'+id,
     reviewBranch:'refs/heads/codex/yt-review-'+id,message:'完成双席任务'};
@@ -43,7 +44,7 @@ function fixture(t) {
   return {root,dir,git,write,add,batch,preview,apply,check};
 }
 
-test('共享任务分支保留过程提交，单独生成可追踪的单提交候选，审查合并后才清理过程分支',t=>{
+test('共享任务分支保留过程提交，生成一笔候选，审查合并后才清理两条临时分支',t=>{
   const {root,batch:b,git,add,preview,apply,check}=fixture(t);
   const index=path.join(root,'.git','index'),before=fs.readFileSync(index);
   const start=preview('start');
@@ -73,12 +74,95 @@ test('共享任务分支保留过程提交，单独生成可追踪的单提交�
   assert.throws(()=>preview('cleanup'),/尚未包含/);
   git('merge','--ff-only','-q',b.reviewBranch);
   const cleanup=preview('cleanup');
+  assert.equal(cleanup.deleteReview,true);
   assert.equal(check('cleanup',cleanup).applied,false);
   apply('cleanup',cleanup);
   assert.equal(check('cleanup',cleanup).applied,true);
   assert.equal(git('branch','--list',b.taskBranch.slice(11)),'');
-  assert.equal(git('rev-parse',b.reviewBranch),git('rev-parse','HEAD'));
+  assert.equal(git('branch','--list',b.reviewBranch.slice(11)),'');
+  assert.equal(git('rev-parse','HEAD'),b.candidate);
   assert.equal(git('rev-list','--count',b.base+'..main'),'1');
+});
+
+for(const operation of ['bisect','rebase']) test('清理不删除其他工作树正在 '+operation+' 的候选分支，旧预览也失效',t=>{
+  const {dir,batch:b,git,add,preview,apply}=fixture(t,{history:true});
+  apply('start');
+  add('A','test');
+  apply('finish');
+  apply('merge');
+  const old=preview('cleanup'),linked=path.join(dir,'other-worktree');
+  const other=(...args)=>git('-C',linked,...args);
+  git('worktree','add','-q','-b','alternate',linked,b.base);
+  fs.writeFileSync(path.join(linked,'A'),'conflict');
+  other('commit','--only','-qm','alternate','--','A');
+  other('switch','-q',b.reviewBranch.slice(11));
+  if(operation==='bisect') {
+    other('bisect','start','HEAD',git('rev-list','--max-parents=0','HEAD'));
+  } else {
+    assert.throws(()=>other('rebase','alternate'));
+    assert.equal(other('diff','--name-only','--diff-filter=U'),'A');
+  }
+  assert.equal(other('branch','--show-current'),'');
+  assert.throws(()=>preview('cleanup'),/工作树/);
+  assert.throws(()=>apply('cleanup',old),e=>e.noGitWrite && e.message.includes('工作树'));
+  assert.equal(git('rev-parse',b.reviewBranch),b.candidate);
+  assert.equal(git('rev-parse',b.taskBranch),b.tip);
+  other(operation,operation==='bisect'?'reset':'--abort');
+  other('switch','-q','--detach','HEAD');
+  assert.equal(preview('cleanup').deleteReview,true);
+});
+
+test('清理前复核候选工作树和分支指向，拒绝陈旧预览，事务失败保留两条分支',t=>{
+  const {root,dir,batch:b,git,write,add,preview,apply,check}=fixture(t);
+  apply('start');
+  add('A','ready');
+  apply('finish');
+  apply('merge');
+  const cleanup=preview('cleanup');
+  const occupied=path.join(dir,'review-worktree');
+  git('worktree','add','-q',occupied,b.reviewBranch.slice(11));
+  assert.throws(()=>apply('cleanup',cleanup),e=>e.noGitWrite && e.message.includes('工作树'));
+  git('worktree','remove',occupied);
+  git('update-ref',b.reviewBranch,b.base,b.candidate);
+  assert.throws(()=>apply('cleanup',cleanup),e=>e.noGitWrite && e.message.includes('变化'));
+  assert.equal(git('rev-parse',b.taskBranch),b.tip);
+  git('update-ref',b.reviewBranch,b.candidate,b.base);
+  const lock='.git/'+b.reviewBranch+'.lock';
+  write(lock,'occupied');
+  try {
+    assert.throws(()=>apply('cleanup',cleanup),/分支操作未获确认/);
+    assert.equal(check('cleanup',cleanup).applied,false);
+    assert.equal(git('rev-parse',b.taskBranch),b.tip);
+    assert.equal(git('rev-parse',b.reviewBranch),b.candidate);
+  } finally {fs.unlinkSync(path.join(root,lock));}
+  add('B','new main commit');
+  assert.throws(()=>apply('cleanup',cleanup),e=>e.noGitWrite && e.message.includes('重新预览'));
+  const latest=preview('cleanup');
+  assert.equal(latest.deleteReview,true);
+  apply('cleanup',latest);
+  assert.equal(git('branch','--list','codex/yt-*'),'');
+  assert.equal(git('rev-parse','HEAD^'),b.candidate);
+});
+
+test('清理恢复区分旧版单删和新版双删，单边丢失不能算完成或回退',t=>{
+  const {batch:b,git,add,preview,apply,check}=fixture(t);
+  apply('start');
+  add('A','ready');
+  apply('finish');
+  apply('merge');
+  const next=preview('cleanup'),legacy={...next};
+  delete legacy.deleteReview;
+  assert.equal(check('cleanup',legacy).applied,false);
+  git('update-ref','-d',b.taskBranch,b.tip);
+  assert.equal(check('cleanup',legacy).applied,true);
+  assert.throws(()=>check('cleanup',next),/无法确认/);
+  git('update-ref','-d',b.reviewBranch,b.candidate);
+  assert.throws(()=>check('cleanup',legacy),/无法确认/);
+  assert.equal(check('cleanup',next).applied,true);
+  git('update-ref',b.taskBranch,b.tip);
+  assert.throws(()=>check('cleanup',next),/无法确认/);
+  assert.equal(git('rev-parse',b.taskBranch),b.tip);
+  assert.equal(git('branch','--list',b.reviewBranch.slice(11)),'');
 });
 
 test('合并预览拒绝主线被其他工作树检出、候选被替换和过程分支有新提交',t=>{
@@ -118,6 +202,33 @@ test('合并也支持已切回原分支，保护被忽略的本机同名文件',
   assert.equal(git('rev-parse','HEAD'),b.candidate);
   assert.equal(fs.readFileSync(path.join(root,'new.txt'),'utf8'),'from the batch');
   assert.equal(git('status','--porcelain'),'');
+});
+
+for(const remove of [false,true]) test('合并前重新核实等长且保留时间的本机改动，禁止'+(remove?'删除':'覆盖'),t=>{
+  const {root,git,write,add,apply,preview}=fixture(t);
+  // Mimic a synchronizer preserving the old timestamp on a same-size edit.
+  git('config','core.trustctime','false');
+  git('config','core.checkStat','minimal');
+  apply('start');
+  if(remove) {
+    git('rm','-q','--','A');
+    git('commit','-qm','remove A');
+  } else add('A','replacement');
+  apply('finish');
+  git('switch','-q','main');
+  const file=path.join(root,'A'),time=new Date('2020-01-01T00:00:00Z');
+  fs.utimesSync(file,time,time);
+  git('update-index','--refresh');
+  const plan=preview('merge'),refs=git('show-ref','--head');
+  write('A','private');
+  fs.utimesSync(file,time,time);
+  assert.equal(git('status','--porcelain'),'');
+  const index=fs.readFileSync(path.join(root,'.git','index'));
+  assert.throws(()=>apply('merge',plan),e=>e.noGitWrite && /工作区文件/.test(e.message));
+  assert.throws(()=>preview('merge'),/工作区文件/);
+  assert.equal(fs.readFileSync(file,'utf8'),'private');
+  assert.equal(git('show-ref','--head'),refs);
+  assert.deepEqual(fs.readFileSync(path.join(root,'.git','index')),index);
 });
 
 test('分支核对拒绝未跟踪、暂存、工作树改动、跳过标记、合并中和已脱离的 HEAD',t=>{

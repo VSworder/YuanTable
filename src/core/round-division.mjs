@@ -39,11 +39,18 @@ function parseItems(t,seats,reply) {
 // messages. No planner process, implicit distribution, or second plan store.
 export function planRows(t) {
   const live=new Map();
+  // Quick proposals can predate the plan that imports them and lack coopId.
+  // Only older archives need a clock comparison. Post numbers survive clock changes.
+  const closed=t?.coopHistory?.at(-1);
   for(const p of t?.posts??[]) {
     if(!p.private || p.withdrawn || p.kind!=='report' || !p.replyTo) continue;
     const number=p.replyTo, original=t.posts[number-1], work=original?.work;
     if(work?.kind!=='plan' || !original.private || original.withdrawn ||
        original.author!=='user' || work.to!==p.author || original.to!==work.to) continue;
+    if(work.coopId) {
+      if(work.coopId!==t.coop?.id) continue;
+    } else if(closed && (closed.closedThrough!=null
+      ? number<=closed.closedThrough : original.time<=closed.events.at(-1).at)) continue;
     const prior=live.get(work.prior);
     if(work.prior!=null && !prior) continue;
     const seats=prior?.seats??work.seats;

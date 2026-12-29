@@ -86,7 +86,7 @@
       <Button DockPanel.Dock="Right" IsCancel="True" Content="关闭" Margin="10,0,0,0"/>
       <Button x:Name="Back" Content="返回修改" Click="BackClicked" DockPanel.Dock="Right"/>
       <Button x:Name="Preview" Click="PreviewClicked" Style="{StaticResource Primary}" DockPanel.Dock="Right"/>
-      <Button x:Name="Cleanup" Content="预览清理任务分支" Click="PreviewClicked" DockPanel.Dock="Right"
+      <Button x:Name="Cleanup" Content="预览清理临时分支" Click="PreviewClicked" DockPanel.Dock="Right"
               ToolTip="已在其他 Git 工具中合并候选时，可直接核对清理条件。" Margin="0,0,10,0"/>
       <Button x:Name="CancelBatch" Content="预览取消空批次" Click="PreviewClicked" DockPanel.Dock="Right"
               Margin="0,0,10,0"/>

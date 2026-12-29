@@ -248,6 +248,28 @@ function launch({dir,cleanups}) {
   return {lines,send,reply,rpc,stop,stdin:child.stdin,hello:()=>rpc({op:'hello'})};
 }
 
+test('only plan editing accepts a larger frame, including a partial header',async t=>{
+  const p=launch(isolated(t));
+  await p.hello();
+  const padding='列'.repeat(15000);
+  for(const op of ['round.coop.save','round.coop.merge','round.coop.preview']) {
+    const data=JSON.stringify({op,spec:{padding},id:op,v:1});
+    p.stdin.write(data.slice(0,7));
+    await delay(5);
+    p.stdin.write(data.slice(7)+'\n');
+    const answer=await p.reply(op);
+    assert.equal(answer.ok,false); // No active desk
+    assert.notEqual(answer.code,'TOO_LARGE');
+  }
+  p.stdin.write('{"op":"round.coop.save","op":"snapshot","v":1,"id":"duplicate","padding":"'+padding+'"}\n');
+  assert.equal((await p.reply('duplicate')).code,'TOO_LARGE');
+  p.send({op:'round.coop.approve',padding,id:'still small'});
+  p.send({op:'round.coop.save',padding:'a'.repeat(1024*1024),id:'over'});
+  await p.rpc({op:'snapshot'});
+  assert.deepEqual(p.lines.filter(r=>r.id===null).map(r=>r.code),['TOO_LARGE','TOO_LARGE']);
+  await p.stop();
+});
+
 test('framing rejects bad input and keeps UTF-8 split across writes, reply precedes live events',async t=>{
   const p=launch(isolated(t));
   p.send({op:'snapshot',id:'before'});

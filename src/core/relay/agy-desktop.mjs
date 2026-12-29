@@ -26,6 +26,8 @@ SOFTWARE.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { isIPv4 } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID, createHmac, createHash, timingSafeEqual } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { desktopWorkspace } from './index.mjs';
@@ -65,6 +67,105 @@ function plainReply(row) {
     (row.tool_calls == null || (Array.isArray(row.tool_calls) && !row.tool_calls.length));
 }
 
+const checkpointFields = new Set(['step_index','source','type','status','created_at','content',
+  'input_tokens','cache_read_tokens','output_tokens','truncated_fields']);
+function checkpoint(row) {
+  return row?.type === 'CHECKPOINT' && row.source === 'SYSTEM' && row.status === 'DONE' &&
+    Number.isSafeInteger(row.step_index) && row.step_index >= 0 &&
+    typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at)) &&
+    typeof row.content === 'string' && !!row.content.trim() &&
+    (row.truncated_fields === undefined || (Array.isArray(row.truncated_fields) &&
+      row.truncated_fields.every(key => key === 'content'))) &&
+    Object.keys(row).every(key => checkpointFields.has(key));
+}
+
+function compactCommand(row) {
+  return row?.type === 'USER_INPUT' && row.source === 'USER_EXPLICIT' && row.status === 'DONE' &&
+    Object.keys(row).every(key => noticeFields.has(key)) && typeof row.content === 'string' &&
+    /^<USER_REQUEST>\n\/compact[ \t]*\n<\/USER_REQUEST>$/.test(normalize(row.content).split('\n<ADDITIONAL_METADATA>')[0]);
+}
+
+// Brief arguments are JSON literals. Only compare the observed, scalar
+// arguments of existing calls. These values are never executed or forwarded.
+function sameCall(call, full) {
+  if (!call?.args || !full?.args || call.name !== full.name ||
+      Object.keys(call).length !== 2 || Object.keys(full).length !== 2 ||
+      Array.isArray(call.args) || Array.isArray(full.args)) return false;
+  const keys = Object.keys(call.args);
+  if (keys.length !== Object.keys(full.args).length) return false;
+  return keys.every(k => {
+    if (typeof call.args[k] !== 'string' || !Object.hasOwn(full.args,k)) return false;
+    try { return JSON.parse(call.args[k]) === full.args[k]; } catch { return false; }
+  });
+}
+
+const commandKeys = new Set(['CommandLine','WaitMsBeforeAsync','BypassSandbox','toolSummary']);
+function commandBoundary(args, result, session) {
+  const cmd = args.CommandLine;
+  if (typeof cmd !== 'string' || !cmd.trim() || /[\r\n\0]/.test(cmd) ||
+      !Object.keys(args).every(k => commandKeys.has(k)) ||
+      ('BypassSandbox' in args && typeof args.BypassSandbox !== 'boolean') ||
+      ('toolSummary' in args && typeof args.toolSummary !== 'string') ||
+      ('WaitMsBeforeAsync' in args && (!Number.isSafeInteger(args.WaitMsBeforeAsync) || args.WaitMsBeforeAsync < 0)) ||
+      shortened(result)) return false;
+  const body = normalize(result.content);
+  // The native launcher reports a failed start as DONE. It settles the
+  // invocation, not the user's task. A running command still needs its notice.
+  if (result.status === 'DONE')
+    return /^Created At: \S+\nCompleted At: \S+\nCommand failed to run: exebox: [^\n]+\n\nNo output from the command\.\n?$/.test(body);
+  return !!startedTask(result,session) && /^Created At: \S+\n/.test(body) &&
+    body.split('\n',3)[2] === 'Task Description: ' + cmd;
+}
+
+// Check one complete batch immediately before this checkpoint in BOTH logs.
+// An incomplete batch, approval, unrecognised tool or extra result cannot
+// become a boundary. Permit at most one trailing command alongside reads.
+function verifiedBatch(brief, full, end, session) {
+  let start = end - 1;
+  while (start > 0 && brief[start].type === 'GENERIC') start--;
+  const n = end - start - 1;
+  for (const rows of [brief,full]) {
+    const plan = rows[start];
+    if (plan?.source !== 'MODEL' || plan.type !== 'PLANNER_RESPONSE' || plan.status !== 'DONE' ||
+        plan.tool_call != null || plan.error != null || plan.error_code != null ||
+        !Array.isArray(plan.tool_calls) || plan.tool_calls.length !== n || !n) return false;
+    for (let j = 0; j < n; j++) {
+      const result = rows[start + j + 1];
+      if (result?.type !== 'GENERIC' || result.source !== 'MODEL' ||
+          result.step_index !== plan.step_index + j + 1 || typeof result.content !== 'string' ||
+          !Object.keys(result).every(k => noticeFields.has(k) || k === 'truncated_fields') ||
+          (result.truncated_fields !== undefined && (!Array.isArray(result.truncated_fields) ||
+            result.truncated_fields.some(k => k !== 'content')))) return false;
+    }
+  }
+  return full[start].tool_calls.every((call,j) => {
+    if (!sameCall(brief[start].tool_calls[j],call)) return false;
+    const result = full[start+j+1], short = brief[start+j+1];
+    if (call.name === 'read_file')
+      return Object.keys(call.args).length === 1 && typeof call.args.Path === 'string' && path.isAbsolute(call.args.Path) &&
+        [short,result].every(r => r.status === 'DONE' &&
+          /^Created At: \S+\nCompleted At: \S+\nShowing lines \d+-\d+ of \d+\n/.test(normalize(r.content)));
+    return call.name === 'run_command' && j === n-1 && !shortened(short) &&
+      commandBoundary(call.args,result,session);
+  });
+}
+
+// Only the observed stand-alone command ends a turn. A checkpoint inside a
+// normal invocation cannot establish idleness, even when marked DONE.
+function verifyCompact(file, size, length, tail) {
+  if (tail.length < 3 || length - size > 2 * 1024 * 1024) fail('桌面压缩前后的记录不足，无法确认。');
+  const rows = tail.slice(-3).map(line => JSON.parse(line));
+  const suffix = readRange(file, size, length - size);
+  if (suffix.length && suffix.at(-1) !== 10) fail('桌面记录尚未写完。');
+  const following = suffix.toString('utf8').split('\n').length - 1;
+  const full = fullTail(file, following + 3);
+  const [before, command, end] = rows;
+  if (!plainReply(before) || !compactCommand(command) || !compactCommand(full[1]) ||
+      !checkpoint(end) || end.step_index < 2 || rows.some((r,i) =>
+        r.step_index !== end.step_index - 2 + i || !sameRecord(r,full[i])))
+    fail('未能核实独立的 /compact 命令和完成记录，请先检查桌面会话。');
+}
+
 function transcriptPath(cfg, id) {
   if (!uuid.test(id)) fail('桌面会话 ID 无效。');
   const root = cfg.desktopBrainDir || path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
@@ -90,11 +191,24 @@ export function snapshot(cfg, id, {allowBusy = false, through} = {}) {
       (running.has(row.status) || approval.has(row.status) ||
         row.status === 'DONE' && (row.type === 'GENERIC' || Array.isArray(row.tool_calls) && row.tool_calls.length))))
     return null;
-  if (!plainReply(row) || !Number.isSafeInteger(row.step_index)) fail('桌面上轮未确认结束，请先检查工具、审批或正在生成的回复。');
+  if ((!plainReply(row) && !checkpoint(row)) || !Number.isSafeInteger(row.step_index)) fail('桌面上轮未确认结束，请先检查工具、审批或正在生成的回复。');
   // A progress message can look like a finished answer while a tool is still running.
   const active = new Set();
   const tail = data.toString('utf8').trimEnd().split('\n');
   if (size > bytes) tail.shift();
+  if (row.type === 'CHECKPOINT') {
+    // Automatic compaction does not finish the user's turn. Only a verified
+    // standalone /compact can become a starting point without a model answer.
+    const previous = tail.length >= 2 ? JSON.parse(tail.at(-2)) : null;
+    if (allowBusy && previous?.step_index === row.step_index - 1) {
+      // A probe can report busy without declaring the batch safe to collect.
+      if (previous.type === 'GENERIC' && previous.source === 'MODEL' ||
+          previous.status === 'DONE' && (
+            previous.type === 'USER_INPUT' && previous.source === 'USER_EXPLICIT' && !compactCommand(previous) ||
+            previous.type === 'SYSTEM_MESSAGE' && (hookBody(previous) || systemEvent(previous)?.restart))) return null;
+    }
+    verifyCompact(file,size,length,tail);
+  }
   for (const line of tail) {
     if (!line.includes('RUNNING') && !line.includes('SYSTEM_MESSAGE')) continue;
     const entry = JSON.parse(line);
@@ -112,6 +226,37 @@ export function snapshot(cfg, id, {allowBusy = false, through} = {}) {
 // Read only the pinned transcript. Keep arguments, tool output and reasoning
 // out of turn replies. A local, opted-in review may inspect a pending command.
 const digest = s => createHash('sha256').update(s).digest('hex');
+
+// A later private turn can move the checkpoint out of the snapshot window.
+// Keep only a hash and the last inspected boundary, never the summary itself.
+const scanned = new Map();
+export function participantCheckpoint(file, pin) {
+  const {ino,birthtimeMs,size} = fs.statSync(file);
+  if (ino !== pin.ino || birthtimeMs !== pin.birthtimeMs || size < pin.size)
+    fail('桌面记录已变化，无法核对压缩位置。');
+  const last = scanned.get(file);
+  const prior = last && last.ino === ino && last.birthtimeMs === birthtimeMs && last.size <= pin.size &&
+    (last.size < pin.size || last.anchor === pin.anchor) ? last : null;
+  const floor = prior?.size ?? 0;
+  let key = prior?.key;
+  for (let end = pin.size; end > floor;) {
+    const start = Math.max(floor,end - 256 * 1024);
+    const buf = readRange(file,start,end - start);
+    const offset = start === floor ? 0 : buf.indexOf(10) + 1;
+    if (start !== floor && (!offset || offset === buf.length)) fail('桌面记录过大，无法核对压缩位置。');
+    const lines = buf.subarray(offset).toString('utf8').split('\n');
+    const line = lines.findLast(s => s.includes('"CHECKPOINT"') && checkpoint(JSON.parse(s)));
+    if (line) {
+      key = digest(line);
+      break;
+    }
+    end = start + offset;
+  }
+  if (scanned.size >= 32) scanned.delete(scanned.keys().next().value);
+  scanned.set(file,{ino,birthtimeMs,size:pin.size,anchor:pin.anchor,key});
+  return key;
+}
+
 const paths = (cfg, id) => {
   const root = path.join(cfg.dataDir, 'desktop-pending');
   return { root, lock: path.join(root, id + '.json'), history: path.join(root, id + '.receipts') };
@@ -144,26 +289,46 @@ function sameContent(row, full) {
   if (shortened(full)) return false;
   if (!shortened(row)) return row.content === full.content;
   if (typeof row.content !== 'string' || typeof full.content !== 'string') return false;
-  const marker = /\n<truncated ([1-9]\d*) bytes>\n/.exec(row.content);
-  if (!marker) return false;
-  const before = row.content.slice(0, marker.index);
-  const after = row.content.slice(marker.index + marker[0].length);
-  return full.content.startsWith(before) && full.content.endsWith(after) &&
-    Buffer.byteLength(full.content) === Buffer.byteLength(before) + Number(marker[1]) + Buffer.byteLength(after);
+  // Summaries can quote earlier truncation markers. Require one unambiguous
+  // cut whose UTF-8 byte count and both visible sides match the full text.
+  const delta = Buffer.byteLength(full.content) - Buffer.byteLength(row.content);
+  let matched = false;
+  for (const marker of row.content.matchAll(/\n<truncated ([1-9]\d*) bytes>\n/g)) {
+    if (Number(marker[1]) !== delta + marker[0].length) continue;
+    const before = row.content.slice(0, marker.index);
+    const after = row.content.slice(marker.index + marker[0].length);
+    if (!full.content.startsWith(before) || !full.content.endsWith(after)) continue;
+    if (matched) return false;
+    matched = true;
+  }
+  return matched;
 }
 
-function restoreContent(base, rows) {
+function sameRecord(row, other) {
+  return ['step_index','created_at','source','type','status'].every(k => row[k] === other?.[k]) &&
+    (!plainReply(row) || plainReply(other)) && (row.type !== 'CHECKPOINT' || (checkpoint(other) &&
+      ['input_tokens','cache_read_tokens','output_tokens'].every(k => row[k] === other[k]))) &&
+    sameContent(row,other);
+}
+
+function restoreContent(base, rows, strict = false) {
   const compact = [JSON.parse(base.anchor.toString('utf8')), ...rows];
   const full = fullTail(base.file, compact.length);
   for (const [i, row] of compact.entries()) {
     const other = full[i];
-    if (['step_index','created_at','source','type','status'].some(k => row[k] !== other?.[k]) ||
-        (plainReply(row) && !plainReply(other)) || !sameContent(row, other))
+    if (!sameRecord(row,other) || (strict && (
+        !isDeepStrictEqual(row.tool_calls,other.tool_calls) || !isDeepStrictEqual(row.tool_call,other.tool_call) ||
+        !isDeepStrictEqual(row.error_code,other.error_code) ||
+        (row.type === 'SYSTEM_MESSAGE' && !isDeepStrictEqual(row,other)))))
       fail('桌面完整记录与简版的轮次或正文不符，无法确认。');
+    if (row.type === 'CHECKPOINT' && compact[i-1]?.type === 'GENERIC' &&
+        !verifiedBatch(compact,full,i,path.basename(path.resolve(base.file,'../../..'))))
+      fail('无法核实压缩前的整批工具调用与结果，请核对桌面记录。');
     // Copy only visible text. inspectTurn still verifies the full user-input hash.
     if (i > 0 && shortened(row) && (row.type === 'USER_INPUT' || plainReply(row)))
       row.content = other.content;
   }
+  return full.slice(1);
 }
 
 function readRows(base) {
@@ -176,24 +341,60 @@ function readRows(base) {
   if (!buf.subarray(0, anchor.length).equals(anchor)) fail('桌面历史发生变化。');
   if (!n || buf.at(-1) !== 10) return [];
   const rows = buf.subarray(anchor.length).toString('utf8').trimEnd().split('\n').map(s => JSON.parse(s));
-  if (rows.some((r, i) => r?.step_index !== base.step + i + 1)) fail('桌面记录序号不连续。');
-  if (rows.some(r => shortened(r) && (r.type === 'USER_INPUT' || plainReply(r))))
-    restoreContent(base, rows);
+  const start = rows[0]?.step_index;
+  if (!Number.isSafeInteger(start) || start < 0 || start > base.step + 1 ||
+      rows.some((r, i) => !Number.isSafeInteger(r?.step_index) || r.step_index !== start + i))
+    fail('桌面记录序号不连续。');
   return rows;
 }
 
+// Only the native tool envelope can raise a notice. Do not infer a command
+// outcome from an agent's prose, or turn an advisory check into a new delivery.
+function commandIssue(base, rows, full) {
+  let plan, issue;
+  for (const [i, result] of rows.entries()) {
+    if (result.type !== 'GENERIC') { plan = result; continue; }
+    if (result.source !== 'MODEL' || result.status !== 'DONE' ||
+        plan?.tool_calls?.[result.step_index - plan.step_index - 1]?.name !== 'run_command' ||
+        typeof result.content !== 'string' || shortened(result) ||
+        !/^Created At: \S+\nCompleted At: \S+\nCommand failed to run: exebox: pinning "[^"\r\n]+": Access is denied\.\.?\n\nNo output from the command\.\n?$/.test(normalize(result.content)))
+      continue;
+    issue = 'unverified';
+    try {
+      full ??= restoreContent(base, rows);
+    } catch {
+      // A short reply was already eligible for collection without the full
+      // log. Keep that contract, but explicitly surface the missing evidence.
+      return issue;
+    }
+    if (verifiedBatch(rows,full,i+1,path.basename(path.resolve(base.file,'../../..'))))
+      return 'sandboxStartFailed';
+  }
+  return issue;
+}
+
 // The App may leave GENERIC at RUNNING forever and append a separate task notice.
+const systemHeader = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. ' +
+  'It is provided by the system as important information to pay attention to.\n\n';
+const noticeFields = new Set(['step_index','source','type','status','created_at','content']);
+
 // Match only the native envelope and the exact session/step. Never forward its payload.
 function systemEvent(row) {
   if (row.source !== 'SYSTEM' || row.type !== 'SYSTEM_MESSAGE' || row.status !== 'DONE') return null;
   const text = normalize(String(row.content || '')).trimEnd();
-  const match = text.match(/(?:^|\n)<SYSTEM_MESSAGE>\n\[Message\] timestamp=\S+ sender=(\S+) priority=(MESSAGE_PRIORITY_\w+) content=([\s\S]+)\n<\/SYSTEM_MESSAGE>$/);
+  const envelope = text.startsWith(systemHeader) ? text.slice(systemHeader.length) : text;
+  const match = envelope.match(/(?:^|\n)<SYSTEM_MESSAGE>\n\[Message\] timestamp=(\S+) sender=(\S+) priority=(MESSAGE_PRIORITY_\w+) content=([\s\S]+)\n<\/SYSTEM_MESSAGE>$/);
   if (!match) return null;
-  const [, sender, priority, body] = match;
+  const [, timestamp, sender, priority, body] = match;
   if (sender === 'system' && priority === 'MESSAGE_PRIORITY_LOW' &&
-      body === '[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.')
-    return { restart: true };
-  if (priority === 'MESSAGE_PRIORITY_HIGH' && body.startsWith('Task id "' + sender + '" finished with result:\n'))
+      match.index === 0 && Object.keys(row).every(k => noticeFields.has(k)) &&
+      body === '[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.') {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(timestamp)) return null;
+    const time = Date.parse(timestamp);
+    return Number.isFinite(time) ? {restart:true, time} : null;
+  }
+  if (priority === 'MESSAGE_PRIORITY_HIGH' && match.index === 0 && Object.keys(row).every(k => noticeFields.has(k)) &&
+      body.startsWith('Task id "' + sender + '" finished with result:\n'))
     return { finished: sender };
   return null;
 }
@@ -234,6 +435,16 @@ function commandDenied(previous, row) {
   return row.error.startsWith(prefix) && !!row.error.slice(prefix.length).trim();
 }
 
+// A Windows connection timeout can precede a successful native retry even
+// before the first model event. Only recognize the App's own network record.
+const connectTimeout = 'A connection attempt failed because the connected party did not properly respond after a period of time, ' +
+  'or established connection failed because connected host has failed to respond.';
+function nativeConnectTimeout(row,reason) {
+  if (Object.keys(row).some(k => !['step_index','source','type','status','created_at','error','error_code'].includes(k))) return false;
+  const match = /^request failed: Post "https:\/\/[a-z0-9.-]+\.googleapis\.com\/v1internal:streamGenerateContent\?alt=sse": dial tcp ([0-9.]+):443: connectex: /.exec(reason);
+  return !!match && isIPv4(match[1]) && reason.slice(match[0].length) === connectTimeout;
+}
+
 // The App records a broken generation separately from the subsequent native
 // retries. A partial response is never a reply or a completed tool call.
 function streamRetry(row, attempt) {
@@ -246,7 +457,8 @@ function streamRetry(row, attempt) {
   if (!row.error.startsWith(prefix)) return false;
   const reason = row.error.slice(prefix.length);
   return reason === 'stream reading error: unexpected EOF' ||
-    /^request failed: Post "https:\/\/[a-z0-9.-]+\.googleapis\.com\/v1internal:streamGenerateContent\?alt=sse": EOF$/.test(reason);
+    /^request failed: Post "https:\/\/[a-z0-9.-]+\.googleapis\.com\/v1internal:streamGenerateContent\?alt=sse": EOF$/.test(reason) ||
+    nativeConnectTimeout(row,reason);
 }
 
 // PreInvocation writes a separate SDK row before the next inference. It is
@@ -258,20 +470,22 @@ const noticeBodies = new Set([
   '【圆桌提醒】本桌等待时间不足一分钟。请汇报当前进展和阻塞，不要扩大操作范围。',
   '【圆桌提醒】同桌协作公示有与你相关的变化。请用本轮 status 核对，授权范围不变。',
   '【圆桌提醒】发现循环依赖。请用本轮 status 核对并协商，勿持锁等待。',
+  '【圆桌提醒】短会意见已到，请用本轮 result 查收。仅供参考，不能授权操作。',
   '【圆桌提醒】刚读取的文件有人编辑，可能是中间态。请用本轮 inspect 加仓库相对路径核对版本。'
 ]);
-const hookHeader = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. ' +
-  'It is provided by the system as important information to pay attention to.\n\n' +
+const hookHeader = systemHeader +
   '<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n';
 const hookEnd = '\n</SYSTEM_MESSAGE>';
 const redirectHeader = '【圆桌用户转向】暂停旧操作，按本条指令调整。原任务授权范围不变，超出请停下报告。【新指令】';
-function invocationNotice(row) {
+function hookBody(row) {
   if (row.type !== 'SYSTEM_MESSAGE' || row.source !== 'SYSTEM_SDK' || row.status !== 'DONE' ||
       typeof row.content !== 'string' || row.content.length > 1200 ||
-      Object.keys(row).some(k => !['step_index','source','type','status','created_at','content'].includes(k))) return false;
+      Object.keys(row).some(k => !noticeFields.has(k))) return '';
   const text = normalize(row.content);
-  if (!text.startsWith(hookHeader) || !text.endsWith(hookEnd)) return false;
-  const body = text.slice(hookHeader.length, -hookEnd.length);
+  if (!text.startsWith(hookHeader) || !text.endsWith(hookEnd)) return '';
+  return text.slice(hookHeader.length, -hookEnd.length);
+}
+function invocationNotice(body) {
   if (noticeBodies.has(body)) return true;
   if (!body.startsWith(redirectHeader)) return false;
   const value = body.slice(redirectHeader.length);
@@ -279,8 +493,30 @@ function invocationNotice(row) {
     !/[\p{C}\p{Zl}\p{Zp}]|--task\b|<\/?(?:SYSTEM_MESSAGE|USER_REQUEST)>/iu.test(value);
 }
 
+// Rewind leaves older rows in place but can reuse their step numbers.
+// Stay at the pinned byte boundary and verify both tails, including the
+// old anchor. The caller must still match the exact outgoing prompt.
+export function desktopEvidence(base) {
+  const rows = readRows(base);
+  const first = rows[0];
+  const rewound = first && first.step_index <= base.step;
+  if (rewound) {
+    const before = JSON.parse(base.anchor.toString('utf8'));
+    if (before.step_index !== base.step || (!plainReply(before) && !checkpoint(before)) ||
+        !(Date.parse(first.created_at) >= Date.parse(before.created_at)) ||
+        first.type !== 'USER_INPUT' || first.source !== 'USER_EXPLICIT' || first.status !== 'DONE')
+      fail('桌面序号回退，无法核对本轮起点。');
+  }
+  // A second restart can occur at position 2 or 3 (after a participant hook).
+  const strict = rewound || rows.slice(1,4).filter(r => systemEvent(r)?.restart).length > 1;
+  const full = strict || rows.some(r => r.type === 'CHECKPOINT' || (shortened(r) && (r.type === 'USER_INPUT' || plainReply(r))))
+    ? restoreContent(base, rows, strict) : undefined;
+  return { rows, full };
+}
+
 function inspectTurn(base, textHash) {
-  const [first, ...rest] = readRows(base);
+  const { rows, full } = desktopEvidence(base);
+  const [first, ...rest] = rows;
   if (!first) return { empty: true, stage: '等待桌面写入' };
   const content = normalize(String(first.content || '')).split('\n<ADDITIONAL_METADATA>')[0];
   if (first.type !== 'USER_INPUT' || first.source !== 'USER_EXPLICIT' || first.status !== 'DONE' ||
@@ -288,6 +524,9 @@ function inspectTurn(base, textHash) {
   let pending = 0, final = null, attempt = 0, partial = false;
   const session = path.basename(path.resolve(base.file, '../../..'));
   const background = new Set();
+  // Only a chronological block of native restarts and a single pinned
+  // participant notice may precede the turn, in either order.
+  let participant = false, restartTime, prefix = 0;
   for (const [i, row] of rest.entries()) {
     const retry = !pending && !final && !background.size && streamRetry(row, attempt);
     if (retry) {
@@ -306,10 +545,36 @@ function inspectTurn(base, textHash) {
     if (partial || (attempt && (row.type !== 'PLANNER_RESPONSE' || row.source !== 'MODEL')))
       fail('反重力断流后的记录无法核对。');
     attempt = 0;
-    if (!pending && !final && !background.size && rest[i - 1]?.source !== 'SYSTEM_SDK' &&
-        invocationNotice(row)) continue;
     const event = systemEvent(row);
-    if (i === 0 && event?.restart) continue;
+    if (event?.restart && i === prefix) {
+      if (restartTime !== undefined && (!systemEvent(rest[i-1])?.restart || event.time <= restartTime))
+        fail('反重力重启通知重复或顺序异常，请核对原窗口。');
+      restartTime = event.time;
+      prefix++;
+      continue;
+    }
+    const body = hookBody(row);
+    if (body && i === prefix && !participant && base.participantHash &&
+        body.startsWith('【圆桌参会 · ') && digest(body) === base.participantHash) {
+      participant = true;
+      prefix++;
+      continue;
+    }
+    // Each later checkpoint needs its own verified batch. A newly started
+    // background command stays live across compaction and progress messages.
+    if (checkpoint(row) && !pending && !final &&
+        (i === prefix || rest[i-1]?.type === 'GENERIC') &&
+        (!background.size || (background.size === 1 && background.has(startedTask(rest[i-1],session)))) &&
+        !/^<USER_REQUEST>\n\s*\/compact(?:\s|$)/.test(content)) {
+      const next = rest[i + 1];
+      if (!next) return {stage:background.size ? '反重力已自动压缩，等待后台工具完成' : '反重力已自动压缩，等待本轮答复'};
+      if (!(next.source === 'MODEL' && next.type === 'PLANNER_RESPONSE') &&
+          !background.has(systemEvent(next)?.finished))
+        fail('自动压缩后出现其他输入或未知事件，无法判定回复归属。');
+      continue;
+    }
+    if (!pending && !final && !background.size && rest[i - 1]?.source !== 'SYSTEM_SDK' &&
+        !(i === prefix && participant && restartTime !== undefined) && invocationNotice(body)) continue;
     if (event?.finished && background.delete(event.finished)) continue;
     const task = startedTask(row, session);
     if (task && pending > 0) {
@@ -350,7 +615,8 @@ function inspectTurn(base, textHash) {
     } else fail('无法识别桌面回复。');
   }
   if (background.size) return { stage: '等待后台工具完成' };
-  if (final) return { stage: '核对最终答复', reply: final.content, step: final.step_index };
+  if (final) return { stage: '核对最终答复', reply: final.content, step: final.step_index,
+    commandIssue: commandIssue(base,rows,full) };
   const last = rest.at(-1);
   const single = pending === 1 && last?.type === 'PLANNER_RESPONSE' && !last.tool_call &&
     last.tool_calls?.length === 1 ? last.tool_calls[0] : null;
@@ -365,8 +631,8 @@ function inspectTurn(base, textHash) {
 }
 
 const questionHash = text => digest('<USER_REQUEST>\n' + normalize(text) + '\n</USER_REQUEST>');
-export function readTurn(base, text) {
-  return inspectTurn(base, questionHash(text)).reply ?? null;
+export function readTurn(base, text, participantHash) {
+  return inspectTurn({...base,participantHash}, questionHash(text)).reply ?? null;
 }
 
 function receipts(history) {
@@ -411,6 +677,8 @@ function restore(cfg, item, peerId) {
   const file = transcriptPath(cfg, item.id);
   const anchor = readRange(file, m.size - m.length, m.length);
   if (digest(anchor) !== m.anchorHash) fail('原会话基线已变化。');
+  if (JSON.parse(anchor.toString('utf8')).type === 'CHECKPOINT')
+    snapshot(cfg, item.id, {through:m.size});
   return { ...m, file, anchor };
 }
 
@@ -488,7 +756,7 @@ export class DesktopBridge {
   }
 
   // Recheck on the next interaction after a restart. No command execution or implicit resend.
-  async recover(cfg, peerId, item, active, deliver, stableMs = 2500) {
+  async recover(cfg, peerId, item, active, deliver, stableMs = 2500, participantHash) {
     if (!active() || !this.pending(cfg, peerId, item)) return false;
     const { lock, history } = paths(cfg, item.id);
     const valid = async () => sameDir(await desktopWorkspace(cfg, item.id), item.cwd) &&
@@ -502,6 +770,7 @@ export class DesktopBridge {
       fs.unlinkSync(lock);
       return false;
     }
+    b.participantHash=participantHash;
     const prev = checkedTurn(b, b.textHash);
     if (!prev.reply) fail('上轮仍待核对，' + prev.stage + '。可点击“核对回执”，未重发。');
     await sleep(stableMs);
@@ -511,7 +780,7 @@ export class DesktopBridge {
     try { current = restore(cfg, item, peerId); } catch { fail('上轮待核对记录已改变。'); }
     if (again.step !== prev.step || again.reply !== prev.reply || current.requestId !== b.requestId)
       fail('上轮答复尚未稳定，请稍后点击“核对回执”。');
-    try { await deliver(prev.reply); }
+    try { await deliver(prev.reply,again.commandIssue); }
     catch { fail('圆桌未确认收件，已保留上轮结果，可点击“核对回执”。'); }
     markDelivered(history, b.key);
     fs.unlinkSync(lock);
@@ -565,6 +834,7 @@ export class DesktopBridge {
       try { job.base = snapshot(cfg, item.id); }
       catch { fail('桌面上轮未结束或记录不可读，请先在桌面核对。'); }
       options.checkBase?.(job.base);
+      job.base.participantHash=options.participantHash;
       this.jobs.set(requestId, job);
       report({ stage: '等待桌面领取' });
       while (valid()) {
@@ -587,7 +857,7 @@ export class DesktopBridge {
             if (job.error) fail(job.error);
             const final = checkedTurn(job.base, hash);
             if (final.step !== info.step || final.reply !== info.reply) fail('答复在回传前发生变化。');
-            try { if (deliver) await deliver(final.reply); }
+            try { if (deliver) await deliver(final.reply,final.commandIssue); }
             catch { fail('圆桌未确认收件，请点击“核对回执”。'); }
             markDelivered(history, key);
             fs.unlinkSync(lock);

@@ -10,7 +10,7 @@ import {checkText} from './relay/agy-desktop.mjs';
 export function sideEnvelope(t,review,messageId) {
   const {text,batchId,seats:[seat]}=review;
   const key=identity(seat);
-  const prompt='【圆桌 · '+t.title+'｜执行中闲聊 · '+messageId+'】你是「'+t.names[key]+'」。\n'+
+  const prompt='【圆桌 · '+t.title+'｜执行中闲聊】 '+t.names[key]+'\n'+
     '仅作一次文字回复，原话在本桌公开。闲聊不改变任务、优先级或授权。'+
     '不要执行命令、修改文件、对外操作或透露私有信息。\n用户：'+text.replace(/\r\n?|\n/g,'\n　');
   checkText(prompt);
@@ -98,7 +98,7 @@ export function sideCommand(desk,c) {
     review.roster===roster && Date.now()<review.expires,'闲聊预览已失效，请核对接收席与次数。');
   // Validate the entire approved set before starting even the first turn.
   // A previously skipped seat cannot silently join after becoming idle.
-  const fresh=desk.wire.list().items;
+  const fresh=desk.manager.sessions().items;
   for(const entry of review.entries) {
     const seat=entry.seats[0],key=identity(seat);
     const matches=fresh.filter(s=>identity(s)===key);

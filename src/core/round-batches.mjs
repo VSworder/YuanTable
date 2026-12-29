@@ -11,11 +11,15 @@ const nextState={start:'active',finish:'review',merge:'merged',cleanup:'closed',
 const notes={
   start:'已切到共享任务分支。派发时选择常规或严格协作编辑，并使用同一目标仓库。',
   finish:'已生成一笔候选提交，仍在任务分支。请选择「审查合并」核对差异。',
-  merge:'已合入原分支并切回。任务和候选分支仍保留，清理任务分支需要另行确认。',
+  merge:'已合入原分支并切回。任务和候选分支仍保留，清理临时分支需要另行确认。',
   cleanup:'已删除本批临时任务分支，候选分支和交接记录保留。',
   cancel:'空任务分支已删除，原分支未改动。',
   archive:'已结束跟踪，所有 Git 内容与交接记录保留。请先核对当前分支，再继续派发。'
 };
+function batchNote(b) {
+  return b.action==='cleanup' && b.reviewDeleted===true
+    ?'已删除本批任务分支和候选分支，保留合入提交和交接记录。':notes[b.action];
+}
 const branch=ref=>ref.replace(/^refs\/heads\//,'');
 const changed='批次已变化，请刷新并重新预览。';
 const sameRoot=(a,b)=>path.relative(a,b)==='';
@@ -75,8 +79,10 @@ function details(b,action,s) {
     lines.push('任务末次提交　'+(b.tip??s.head),'候选分支　'+branch(b.reviewBranch),
       '候选提交　'+(b.candidate??s.candidate),'提交说明　'+b.message);
     if(action==='cleanup') {
-      lines.push('已核实合入提交　'+(b.mergedCommit??b.candidate),'','原分支历史中包含合入提交。仅删除上述任务分支，保留候选分支。'+
-        '旧提交号仍在交接记录中，失去引用后原始差异可能被 Git 回收。');
+      lines.push('已核实合入提交　'+(b.mergedCommit??b.candidate),'',
+        s.deleteReview?'原分支历史已包含候选提交。将删除上述任务分支和候选分支。':
+          '原分支已包含试合结果，但未包含原候选提交。仅删除上述任务分支，保留候选分支。',
+        '交接记录和提交号保留。失去引用的过程提交可能被 Git 回收。');
     } else {
       lines.push('','将以批次起点为唯一父提交，使用任务分支最终文件树新建一笔本地候选提交。'+
         '使用本仓 Git 身份，不运行提交钩子，不签名。请在合入前自行审查、测试。');
@@ -92,7 +98,7 @@ function details(b,action,s) {
 
 function present(b) {
   const {id,root,state,base,baseBranch,taskBranch,reviewBranch,message,tip,candidate}=b;
-  let instruction=notes[b.action];
+  let instruction=batchNote(b);
   if(state==='review') instruction='选择「审查合并」查看差异。你确认后，圆桌将候选合入 '+branch(baseBranch)+
     '。如果原分支已有新提交，先试合，再审查最终差异。已在外部合入候选的，可直接预览清理。';
   if(state==='pending') instruction='上次操作结果未明。请先核对 Git 结果，不要重复操作。';
@@ -188,7 +194,8 @@ export class RoundBatches {
   offer({b,action,snapshot,before},stage) {
     const token=randomUUID(),text=details(b,action,snapshot);
     this.review={token,b,action,snapshot,before,expires:Date.now()+(action==='merge'?900000:120000)};
-    return {token,action,details:text,...(stage?{stage}:{})};
+    return {token,action,details:text,...(stage?{stage}:{}),
+      ...(action==='cleanup'?{deleteReview:snapshot.deleteReview}:{})};
   }
   consume(c,t,trial) {
     const review=this.review;
@@ -255,10 +262,11 @@ export class RoundBatches {
       b.commits=snapshot.commits.map(c=>c.id);
     }
     if(action==='merge') b.mergedCommit=result.mergedCommit;
+    if(action==='cleanup') b.reviewDeleted=snapshot.deleteReview===true;
     b.state=nextState[action];
     b.action=action;
     this.replace(JSON.stringify(pending),b);
-    return {note:notes[action],batch:present(b)};
+    return {note:batchNote(b),batch:present(b)};
   }
   check(t,id) {
     const pending=this.record(t.peer,id);

@@ -8,7 +8,7 @@ namespace YuanTable;
 public partial class RoundView
 {
     private record Paused(string[] Order,bool Close,bool PauseEach,bool Auto=false);
-    private record AgainScope(string[] Order,string Mode,int Through);
+    private record AgainScope(string[] Order,string Mode,int Through,bool AutoLead=false);
     // Older tables only store the fixed ten-minute deadline.
     private record Budget(int Id,int Used,int Limit,int PerSeat,long? Deadline,Dictionary<string,int> Counts,
         Paused? Paused,string? History,bool Ended,int RoundMinutes=10,AgainScope? Again=null,bool Chat=false);
@@ -19,13 +19,16 @@ public partial class RoundView
     private Budget? budget;
     private bool canPause,pausing;
     private bool Automatic=>AutoOrder.IsChecked==true;
+    private const int AutoSafetyCalls=30,AutoSafetyMinutes=60;
+    private bool defaultLimits;
     private string? autoPreviewToken,extensionPreviewToken;
     private bool AutoScopeConflict=>Automatic && History.SelectedIndex==Array.IndexOf(HistoryModes,"selected");
     private readonly List<int> quotes=new();
 
     // Only restore an unconfirmed form. A changed budget or mode invalidates it.
     internal record AgendaDraft(string Mode,int? Id,int? Used,bool? Ended,bool Resume,bool Dynamic,bool Auto,
-        string Limit,string SeatLimit,int TimeIndex,int History,bool Close,string[]? Order,string Raw,string[] Roster);
+        string Limit,string SeatLimit,int TimeIndex,int History,bool Close,string[]? Order,string Raw,string[] Roster,
+        bool DefaultLimits=false);
     private string[] DefaultKeys()=> (Automatic || mode=="chat"?chosen.AsEnumerable():chosen.Append(chosen[0]))
         .Select(s=>s.Key).ToArray();
     private bool UsesDefaultOrder()
@@ -41,7 +44,7 @@ public partial class RoundView
         catch(InvalidOperationException) {order=[];}
         return new(mode,budget?.Id,budget?.Used,budget?.Ended,Continue.IsChecked==true,PauseEach.IsChecked==true,Automatic,
             TotalLimit.Text,SeatLimit.Text,RoundLimit.SelectedIndex,History.SelectedIndex,Closing.IsChecked==true,order,Sequence.Text,
-            chosen.Select(s=>s.Key).ToArray());
+            chosen.Select(s=>s.Key).ToArray(),defaultLimits);
     }
     private bool RestoreAgenda(AgendaDraft draft)
     {
@@ -50,6 +53,8 @@ public partial class RoundView
            draft.History<0 || draft.History>=HistoryModes.Length || draft.TimeIndex<0 || draft.TimeIndex>=RoundMinuteChoices.Length ||
            draft.Order?.Any(k=>!draft.Roster.Contains(k))==true || draft.Resume && (budget==null || budget.Ended))
             return false;
+        defaultLimits=false;
+        (draft.Auto?AutoOrder:draft.Dynamic?PauseEach:FixedOrder).IsChecked=true;
         ConfigureLimits(draft.Resume);
         if(!draft.Resume) {
             TotalLimit.Text=draft.Limit;
@@ -57,7 +62,7 @@ public partial class RoundView
             RoundLimit.SelectedIndex=draft.TimeIndex;
         }
         History.SelectedIndex=draft.History;
-        (draft.Auto?AutoOrder:draft.Dynamic?PauseEach:FixedOrder).IsChecked=true;
+        defaultLimits=!draft.Resume && draft.DefaultLimits;
         if(draft.Order==null) DefaultOrder();
         else if(draft.Order.Length>0) SetOrder(draft.Order,draft.Close);
         else {
@@ -71,7 +76,7 @@ public partial class RoundView
     private string[] OrderKeys(bool checkRoster=true)
     {
         var parts=Sequence.Text.Split([' ', ',', '，','→','\t'],StringSplitOptions.RemoveEmptyEntries);
-        if(parts.Length==0) throw new InvalidOperationException(Automatic?"请在发言设置中填入至少两位参与者的席号。":"请指定至少一个发言席号。");
+        if(parts.Length==0) throw new InvalidOperationException(Automatic?"请在成员列表选择至少两位参与者。":"请指定至少一个发言席号。");
         var keys=parts.Select(value=>{
             if(!int.TryParse(value,out int i) || i<1 || i>chosen.Count)
                 throw new InvalidOperationException($"请用空格分隔席号，范围 1 到 {chosen.Count}。");
@@ -87,7 +92,7 @@ public partial class RoundView
         try {
             var keys=OrderKeys();
             var labels=keys.Select(k=>chosen.First(s=>s.Key==k).Label);
-            Sub.Text=Automatic?$"自动接话　{labels.First()} 先发　·　可参与 {keys.Length} 席":
+            Sub.Text=Automatic?"自动接话　·　"+(keys.Length==chosen.Count?"全桌参与":$"已选 {keys.Length} 席"):
                 PauseEach.IsChecked==true?"本次只发给　"+labels.First():
                 $"共 {keys.Length} 次　"+string.Join("  →  ",labels);
         } catch(InvalidOperationException ex) {Sub.Text=ex.Message;}
@@ -97,11 +102,14 @@ public partial class RoundView
     {
         if(!IsInitialized) return;
         SequenceLabel.Text=Automatic?"参与名单":"依次发言";
-        SequenceHint.Text=Automatic?"首位先发，席号不重复，如 3 1":"用空格分隔席号，如 1 3 1";
-        Sequence.ToolTip=Automatic?"至少两席，用空格分开。3 1 表示第三席先发，仅第三席和第一席可接话。":
+        SequenceHint.Text=Automatic?"在成员列表选择参与者":"用空格分隔席号，如 1 3 1";
+        Sequence.ToolTip=Automatic?"至少两席，圆桌从参与者中选择开场和接话成员。":
             "填席号，用空格分开。例 1 3 1 表示跳过第二席，让第一席再回应。";
         Closing.Visibility=Shown(!Automatic);
-        ModeNote.Text=Automatic?"按上限自动接话，可提前停止":sender==PauseEach?"每次只发一席，答完再选":"按设定顺序转发";
+        ModeNote.Text=Automatic?"圆桌选人，讨论收敛时停下":sender==PauseEach?"每次只发一席，答完再选":"按设定顺序转发";
+        // Do not replace custom limits, legacy drafts or an existing approval
+        // just because the user changes speaking strategy.
+        if(defaultLimits && Continue.IsChecked!=true) ConfigureLimits(false);
         if(Automatic) {
             Closing.IsChecked=false;
             // Collapse repeated turns without widening a hand-picked sharing scope.
@@ -119,17 +127,27 @@ public partial class RoundView
     }
     private void ConfigureLimits(bool resume)
     {
+        ResetLimits.IsEnabled=!resume;
         Continue.IsChecked=TotalLimit.IsReadOnly=SeatLimit.IsReadOnly=resume;
-        TotalLimit.Text=(resume?budget!.Limit:chosen.Count+1).ToString();
-        SeatLimit.Text=(resume?budget!.PerSeat:2).ToString();
+        TotalLimit.Text=(resume?budget!.Limit:Automatic?AutoSafetyCalls:chosen.Count+1).ToString();
+        SeatLimit.Text=(resume?budget!.PerSeat:Automatic?AutoSafetyCalls:2).ToString();
         RoundLimit.IsEnabled=!resume;
-        RoundLimit.SelectedIndex=Array.IndexOf(RoundMinuteChoices,budget?.RoundMinutes??10);
+        RoundLimit.SelectedIndex=Array.IndexOf(RoundMinuteChoices,resume?budget!.RoundMinutes:Automatic?AutoSafetyMinutes:10);
+        defaultLimits=!resume;
+    }
+    private void ResetLimitsClicked(object sender,RoutedEventArgs e)
+    {
+        if(Continue.IsChecked==true || !Agenda.IsEnabled || !Body.IsEnabled || pending) return;
+        CancelHold();
+        ConfigureLimits(false);
+        Buttons();
     }
     private void ConfigureAgenda(bool resume,bool keepMode=false)
     {
         if(peer==null || chosen.Count<2) return;
         if(CurrentChat && budget!.Paused==null) resume=true;
         var previous=keepMode && !resume?CaptureAgenda():null;
+        if(!resume && !keepMode) AutoOrder.IsChecked=true;
         ConfigureLimits(resume);
         if(previous!=null && previous.History>=0) {
             // A new topic still needs its own confirmation. Preserve the user's
@@ -138,6 +156,7 @@ public partial class RoundView
             SeatLimit.Text=previous.SeatLimit;
             RoundLimit.SelectedIndex=previous.TimeIndex;
             History.SelectedIndex=previous.History;
+            defaultLimits=previous.DefaultLimits;
         } else RestoreHistory(resume);
         if(resume && budget?.Paused is { } paused) {
             (paused.Auto?AutoOrder:paused.PauseEach?PauseEach:FixedOrder).IsChecked=true;
@@ -146,7 +165,6 @@ public partial class RoundView
             AutoOrder.IsChecked=true;
             SetOrder(prior.Order,false);
         } else {
-            if(!keepMode) (mode=="chat"?AutoOrder:FixedOrder).IsChecked=true;
             if(!keepMode || previous?.Order==null) DefaultOrder();
             else SequenceChanged(Sequence,null!);
         }
@@ -171,25 +189,30 @@ public partial class RoundView
         BudgetRow.Visibility=Shown(budget!=null);
         bool spent=budget?.Again!=null && budget.Used>=budget.Limit;
         Continue.IsEnabled=budget is {Ended:false} && (!spent || CurrentChat);
-        BudgetInfo.Text=budget==null?"席号用空格分隔。点名只问一席，跳过不消耗次数。":
+        BudgetInfo.Text=budget==null?"点名只问一席，跳过不消耗次数。":
             $"第 #{budget.Id} 题　已用 {budget.Used}/{budget.Limit} 次　剩余 {budget.Limit-budget.Used} 次　"+
             (activeDiscussionCard!=null?"等待处理问题，讨论计时暂停":RoundEnd(budget));
         BudgetInfo.ToolTip=budget==null?null:string.Join("\n",chosen.Select(s=>
             $"{s.Label}　{budget.Counts.GetValueOrDefault(s.Key)}/{budget.PerSeat} 次"));
         Continue.ToolTip=spent?"本轮次数已用完。原轮未过期时，清空输入和引用可预览「再聊」。":
-            "沿用剩余次数与原时限。取消勾选后可在「发言设置」调整次数和时限，发起新一轮。";
+            "沿用剩余次数与原时限。取消勾选后可在「高级设置」调整次数和时限，发起新一轮。";
     }
     // This shortcut belongs to the last verified automatic run, even after a
     // reopen. It never uses the new-round editor or silently sends its draft.
-    private bool CanContinueAuto=>peer!=null && !readOnly && !Active && !pending && mode!="execute" &&
+    private bool CanContinueAuto=>peer!=null && !readOnly && !Active && !pending && activeDiscussionCard==null && mode!="execute" &&
         budget is { Ended:false,Paused:null,Again:{ } again } && again.Mode==mode && again.Through==Feed.Items.Count &&
         (budget.RoundMinutes==0 || budget.Deadline>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) &&
         Draft.Text.Length==0 && quotes.Count==0;
+    // Natural continuation still requires a fresh preview. Keep the original
+    // deadline and do not raise an explicit per-seat limit behind the scenes.
+    private bool NaturalAgain=>budget is {Again.AutoLead:true} b && b.PerSeat>=b.Limit;
+    private int AgainAllowance=>!NaturalAgain?2:
+        Math.Min(AutoSafetyCalls,budget!.Limit>budget.Used?budget.Limit-budget.Used:budget.Limit);
     private void SetCustomCount(bool custom)
     {
         AgainCount.Visibility=Shown(custom);
         AgainCustom.Content=custom?"取消":"自定";
-        Again.Content=custom?"预览续聊":"再聊 2 次";
+        Again.Content=custom?"预览续聊":NaturalAgain?"继续讨论":"再聊 2 次";
         if(!custom) AgainCount.Text="2";
         else { AgainCount.Focus(); AgainCount.SelectAll(); }
     }
@@ -199,7 +222,7 @@ public partial class RoundView
     {
         if(!CanContinueAuto || budget==null)
             throw new InvalidOperationException("原轮已变化或超过时限，请核对本桌状态。未发起续聊。");
-        int count=2;
+        int count=AgainAllowance;
         if(AgainCount.Visibility==Visibility.Visible && (!int.TryParse(AgainCount.Text,out count) || count<1))
             throw new InvalidOperationException("请填写这次要再聊的次数，至少 1 次。");
         var data=await client!.SendAsync(new {op="round.preview",peer,strategy="auto",extend=count,
@@ -249,6 +272,7 @@ public partial class RoundView
     {
         if(readOnly || busy || edit!=null || mode=="execute") return;
         int number=(int)((Button)sender).Tag;
+        CancelHold();
         if(!quotes.Remove(number)) {
             if(quotes.Count>=8) { Status.Text="最多选 8 条原话，再点同一条可取消。"; return; }
             quotes.Add(number);
@@ -259,6 +283,7 @@ public partial class RoundView
     }
     private void ClearQuoteClicked(object sender,RoutedEventArgs e)
     {
+        CancelHold();
         quotes.Clear();
         UpdateQuote();
         Buttons();
@@ -360,25 +385,35 @@ public partial class RoundView
         string action=Automatic?"自动转发给":PauseEach.IsChecked==true?"仅发给":"发给";
         SendNotice.Text=review?"成员或接入状态有变化，发送前请核对范围。":
             $"{action} {names}　·　{access}";
-        SendNotice.ToolTip=SendNotice.Text+"\n本桌公开，后续发言者可补收。原会话保留记录，调用消耗额度。"+
+        var safety=Automatic && SelectedTimeText() is { } time?$"\n本轮最多 {TotalLimit.Text} 次 · {time}。讨论收敛时会提前停止。":"";
+        SendNotice.ToolTip=SendNotice.Text+safety+"\n本桌公开，后续发言者可补收。原会话保留记录，调用消耗额度。"+
             (queue?"\nCodex 沿用原会话权限，无法强制只读，已排队的消息无法撤回。":"");
         SendNotice.Visibility=Visibility.Visible;
     }
 
-    internal bool PrepareDiscussion(JsonElement data,int? extra,bool direct)
+    private string? SelectedTimeText()=>Continue.IsChecked==true && budget!=null?
+        RoundEnd(budget):RoundLimit.SelectedItem?.ToString();
+    private static bool SameParticipants(string[] prior,string[] current)=>
+        prior.Length==current.Length && prior.Distinct().Count()==prior.Length && prior.ToHashSet().SetEquals(current);
+
+    internal bool PrepareDiscussion(JsonElement data,int? extra,bool direct,int? announce=null,string[]? recipients=null)
     {
         workPreview=false;
-        autoPreviewToken=extensionPreviewToken=null;
+        autoPreviewToken=extensionPreviewToken=announcementToken=null;
         var targets=data.GetProperty("targets").EnumerateArray().ToArray();
         var order=data.GetProperty("order").Deserialize<string[]>(options)!;
         int calls=data.GetProperty("calls").GetInt32();
         bool dynamicOrder=data.GetProperty("pauseEach").GetBoolean();
         bool automatic=data.TryGetProperty("auto",out var auto) && auto.GetBoolean();
+        bool autoLead=data.TryGetProperty("autoLead",out var lead) && lead.GetBoolean();
         var approved=automatic?order:order.Take(calls).ToArray();
         var seats=approved.Distinct().Select(k=>chosen.Single(s=>s.Key==k)).ToArray();
         bool extending=data.TryGetProperty("extension",out var previous) && previous.ValueKind==JsonValueKind.Object;
+        bool announcing=data.TryGetProperty("announcement",out var notice);
         if(data.GetProperty("title").GetString()!=deskTitle || extending!=extra.HasValue ||
-           (!extending && (dynamicOrder!=(PauseEach.IsChecked==true) || automatic!=Automatic || !order.SequenceEqual(OrderKeys()))) ||
+           announcing!=announce.HasValue ||
+           (!extending && !announcing && (dynamicOrder!=(PauseEach.IsChecked==true) || automatic!=Automatic ||
+               autoLead!=automatic || !(automatic?SameParticipants(order,OrderKeys()):order.SequenceEqual(OrderKeys())))) ||
            (!automatic && calls!=(dynamicOrder?1:order.Length)) ||
            !targets.Select(t=>t.GetProperty("key").GetString()).SequenceEqual(seats.Select(s=>s.Key)))
             throw new InvalidOperationException("桌名、原会话或发言安排已变，请刷新会话并重新预览。");
@@ -388,7 +423,25 @@ public partial class RoundView
         bool resume=data.GetProperty("continuing").GetBoolean();
         if((!extending && (resume!=(Continue.IsChecked==true) || limits.RoundMinutes!=SelectedRoundMinutes)) ||
            resume && (limits.Id!=budget?.Id || limits.Deadline!=budget?.Deadline))
-            throw new InvalidOperationException("本轮或时限已变化，请核对发言设置并重新预览。");
+            throw new InvalidOperationException("本轮或时限已变化，请核对高级设置并重新预览。");
+        if(announce is int sourceNumber) {
+            var number=sourceNumber==0?Feed.Items.Count+1:sourceNumber;
+            var expected=sourceNumber==0?(mode=="chat"?string.Join("\n",Unsent().Select(p=>p.Text)):Draft.Text.Trim()):
+                Feed.Items.Cast<Post>().Single(p=>p.Number==sourceNumber).Text;
+            var included=(sourceNumber==0?quotes.AsEnumerable():Enumerable.Empty<int>()).Append(number).Order().ToArray();
+            if(direct || automatic || extending || dynamicOrder || close || calls<1 ||
+               data.GetProperty("mode").GetString()!=mode || data.TryGetProperty("workKind",out _) ||
+               notice.GetProperty("source").GetInt32()!=sourceNumber || notice.GetProperty("number").GetInt32()!=number ||
+               !order.SequenceEqual(AnnouncementOrder(sourceNumber,recipients)) || calls>limits.Limit-limits.Used ||
+               limits.Used!=(resume?budget!.Used:0) || !int.TryParse(TotalLimit.Text,out var shown) || limits.Limit!=shown ||
+               !int.TryParse(SeatLimit.Text,out var cap) || limits.PerSeat!=cap ||
+               targets.Any(t=>{
+                   var rows=t.GetProperty("materials").EnumerateArray().ToArray();
+                   return !rows.Select(r=>r.GetProperty("number").GetInt32()).SequenceEqual(included) ||
+                       rows[^1].GetProperty("来源").GetString()!="用户决定" || rows[^1].GetProperty("正文").GetString()!=expected;
+               }))
+                throw new InvalidOperationException("决定内容、名单或次数已变化，请重新预览。");
+        }
         if(extending) {
             if(!automatic || !resume || !CanContinueAuto || budget?.Again is not { } prior ||
                !prior.Order.ToHashSet().SetEquals(order) || prior.Order.Length!=order.Length ||
@@ -410,7 +463,7 @@ public partial class RoundView
             close!=(!automatic && Closing.IsChecked==true) || limits.Used!=(resume?budget!.Used:0) ||
             !int.TryParse(TotalLimit.Text,out int shownLimit) || shownLimit!=limits.Limit ||
             !int.TryParse(SeatLimit.Text,out int shownSeatLimit) || shownSeatLimit!=limits.PerSeat))
-            throw new InvalidOperationException("讨论模式或次数已变化，未发送。请重新核对发言设置。");
+            throw new InvalidOperationException("讨论模式或次数已变化，未发送。请重新核对高级设置。");
         acceptQueue=targets.Any(t=>t.GetProperty("route").GetString()=="queue");
         bool changed=peer==null || changedRosters.Contains(peer) || SendNotice.Visibility!=Visibility.Visible;
         for(int i=0;i<targets.Length;i++) {
@@ -423,24 +476,33 @@ public partial class RoundView
                 !target.TryGetProperty("scopeStamp",out var stamp) || stamp.GetString()!=seat.ScopeStamp ||
                 target.GetProperty("route").GetString()!=seat.Route ||
                 target.GetProperty("label").GetString()!=seat.Label ||
+                target.TryGetProperty("hookNote",out var warning) && !string.IsNullOrEmpty(warning.GetString()) ||
                 target.GetProperty("deferred").EnumerateArray().Any(n=>n.GetInt32()>=limits.Id);
         }
         token=data.GetProperty("token").GetString();
         autoPreviewToken=automatic?token:null;
         extensionPreviewToken=extending?token:null;
+        announcementToken=announcing?token:null;
+        announcementSource=announce??0;
         skip=null;
         if(direct && !changed) return true;
-        ReviewTitle.Text=extending?$"接续{(mode=="chat"?"闲聊":"议题")} #{limits.Id}　·　最多再聊 {calls} 次":
+        ReviewTitle.Text=announcing?$"传达决定　·　{calls} 席各回应一次":
+            extending?$"接续{(mode=="chat"?"闲聊":"议题")} #{limits.Id}　·　最多再聊 {calls} 次":
             automatic?$"确认自动接话　·　{targets.Length} 席　最多 {calls} 次发言":
             $"确认共享范围　·　{targets.Length} 席　{calls} 次发言";
         var scope=$"原会话将收到桌名「{deskTitle}」、{(mode=="chat"?"闲聊":"议题")}说明和本次材料。";
-        var schedule=automatic?"自动接话":dynamicOrder?"动态顺序":"固定顺序";
+        if(announcing) scope+=announce==0?"首次投递时记入决定板。只发决定和所选引用。":
+            $"只发已保存的决定 #{announce}，不附带草稿和原选项。已回应者跳过。";
+        var schedule=announcing?"传达决定":automatic?"自动接话":dynamicOrder?"动态顺序":"固定顺序";
         var sequence=automatic?$"{names[order[0]]} 先发　·　可参与　"+string.Join("、",approved.Select(k=>names[k])):
             string.Join(" → ",approved.Select(k=>names[k]))+
             (close && approved.Length==order.Length?"（最后收尾）":"");
         var timing=resume?"续本轮，"+RoundEnd(limits):limits.RoundMinutes==0?"新一轮，不限整轮":
             $"新一轮，整轮 {limits.RoundMinutes} 分钟，从确认发送起计时";
-        var quota=$"{timing}。每次发言最多等待十分钟。总上限 {limits.Limit}，已用 {limits.Used}，每席最多 {limits.PerSeat} 次。调用可能消耗额度。";
+        if(autoLead && data.TryGetProperty("openingReason",out var reason)) sequence+="。"+reason.GetString();
+        var quota=automatic && limits.PerSeat>=limits.Limit?
+            $"{timing}。圆桌按讨论进展分配发言，整轮最多 {limits.Limit} 次，已用 {limits.Used} 次。每次发言最多等待十分钟。调用可能消耗额度。":
+            $"{timing}。每次发言最多等待十分钟。总上限 {limits.Limit}，已用 {limits.Used}，每席最多 {limits.PerSeat} 次。调用可能消耗额度。";
         if(extending) {
             var prior=budget!;
             var index=Array.IndexOf(HistoryModes,prior.History??"current");
@@ -454,7 +516,9 @@ public partial class RoundView
         var forwarding=automatic?$"确认后最多发言 {calls} 次。圆桌只在名单内选人，自动转发未读答复，不再逐席确认。可提前停止，末次视情况归纳。插话或暂停后需重新确认。":
             dynamicOrder?"本次仅确认一席。下一位由你选择并确认。":
             "按上述顺序转发，每次另附前面各席尚未送达的新答复。插话或暂停后需重新预览。";
-        if(mode=="chat" && limits.Chat && !dynamicOrder && calls>1)
+        if(announcing)
+            forwarding=$"按发言名单依次发送，共 {calls} 次调用。不转发彼此的回应，每人可独立提异议。「已解决」不会提前结束。收齐后停止，不派发任务。";
+        else if(mode=="chat" && limits.Chat && !dynamicOrder && calls>1)
             forwarding=(automatic?"仅在上述名单内自动接话。":"按上述顺序转发。")+
                 "本轮中长按确认的补充会在当前答复核实后交给下一席，后续各席可补收。暂停后需重新核对。";
         const string queue="排队的 Codex 沿用原会话权限，无法强制只读。停止转发也无法撤回已排队的消息。排队材料会作为本机 CLI 参数传递。";
@@ -486,6 +550,10 @@ public partial class RoundView
             if(target.TryGetProperty("waitHint",out var waitingHint) && waitingHint.GetString() is {Length:>0} hint) {
                 details.AppendLine(hint);
                 info.Add(new("排队",hint,true));
+            }
+            if(target.TryGetProperty("hookNote",out var participantNote) && participantNote.GetString() is {Length:>0} participantWarning) {
+                details.AppendLine(participantWarning);
+                info.Add(new("参会插件",participantWarning,true));
             }
             if(!string.IsNullOrEmpty(seat.Problem)) info.Add(new("注意",seat.Problem,true));
             if(target.TryGetProperty("model",out var m)) {
@@ -526,6 +594,7 @@ public partial class RoundView
         var action=automatic?(acceptQueue?"同意以原权限排队并自动接话":"确认自动接话"):
             acceptQueue?"同意以原权限排队并共享":"同意共享并发起";
         if(extending) action=acceptQueue?"同意以原权限排队并续聊":"确认续聊";
+        if(announcing) action=acceptQueue?"同意以原权限排队并传达":"确认传达决定";
         ShowReview(action,true,discussion:true);
         return false;
     }

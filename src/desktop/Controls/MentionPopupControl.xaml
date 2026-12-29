@@ -1,0 +1,174 @@
+<UserControl x:Class="YuanTable.MentionPopupControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Focusable="False"
+             IsTabStop="False"
+             KeyboardNavigation.TabNavigation="None"
+             KeyboardNavigation.DirectionalNavigation="None"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True"
+             AutomationProperties.Name="成员候选列表">
+  <UserControl.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="/YuanTable;component/Themes/RoundTheme.xaml"/>
+      </ResourceDictionary.MergedDictionaries>
+    </ResourceDictionary>
+  </UserControl.Resources>
+
+  <Border Style="{StaticResource RoundSurface}"
+          BorderBrush="{StaticResource RoundMint}"
+          MinWidth="248"
+          MaxWidth="340"
+          Focusable="False">
+    <DockPanel Focusable="False">
+      <Border DockPanel.Dock="Top"
+              Background="{StaticResource RoundBar}"
+              BorderBrush="{StaticResource RoundStroke}"
+              BorderThickness="0,0,0,1"
+              Padding="10,6"
+              Focusable="False"
+              PreviewMouseLeftButtonDown="ChromePressed">
+        <DockPanel Focusable="False">
+          <TextBlock DockPanel.Dock="Right"
+                     Text="↑↓ · Tab / Enter"
+                     FontFamily="Consolas, Microsoft YaHei UI"
+                     FontSize="11"
+                     Foreground="{StaticResource RoundMuted}"
+                     VerticalAlignment="Center"
+                     Focusable="False"/>
+          <TextBlock Text="选择成员"
+                     FontSize="11"
+                     Foreground="{StaticResource RoundMuted}"
+                     VerticalAlignment="Center"
+                     Margin="0,0,12,0"
+                     Focusable="False"/>
+        </DockPanel>
+      </Border>
+
+      <Grid Focusable="False">
+        <ScrollViewer x:Name="ListScroll"
+                      MaxHeight="240"
+                      Focusable="False"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+          <ScrollViewer.Resources>
+            <ControlTemplate x:Key="ScrollPage" TargetType="RepeatButton">
+              <Border Background="Transparent"/>
+            </ControlTemplate>
+            <Style TargetType="ScrollBar">
+              <Setter Property="Width" Value="7"/>
+              <Setter Property="Focusable" Value="False"/>
+              <Setter Property="Template">
+                <Setter.Value>
+                  <ControlTemplate TargetType="ScrollBar">
+                    <Border Background="{StaticResource RoundPanel}" SnapsToDevicePixels="True">
+                      <Track x:Name="PART_Track" Orientation="Vertical" IsDirectionReversed="True">
+                        <Track.DecreaseRepeatButton>
+                          <RepeatButton Command="ScrollBar.PageUpCommand" Template="{StaticResource ScrollPage}" Focusable="False"/>
+                        </Track.DecreaseRepeatButton>
+                        <Track.Thumb>
+                          <Thumb Focusable="False">
+                            <Thumb.Template>
+                              <ControlTemplate TargetType="Thumb">
+                                <Border x:Name="Grip" Background="#46525D" Margin="1,2"/>
+                                <ControlTemplate.Triggers>
+                                  <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Grip" Property="Background" Value="#617581"/>
+                                  </Trigger>
+                                  <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="Grip" Property="Background" Value="{StaticResource RoundMint}"/>
+                                  </Trigger>
+                                </ControlTemplate.Triggers>
+                              </ControlTemplate>
+                            </Thumb.Template>
+                          </Thumb>
+                        </Track.Thumb>
+                        <Track.IncreaseRepeatButton>
+                          <RepeatButton Command="ScrollBar.PageDownCommand" Template="{StaticResource ScrollPage}" Focusable="False"/>
+                        </Track.IncreaseRepeatButton>
+                      </Track>
+                    </Border>
+                  </ControlTemplate>
+                </Setter.Value>
+              </Setter>
+            </Style>
+          </ScrollViewer.Resources>
+
+          <ItemsControl x:Name="Options"
+                        Focusable="False"
+                        KeyboardNavigation.IsTabStop="False">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border x:Name="Row"
+                        Focusable="False"
+                        Cursor="Hand"
+                        Background="Transparent"
+                        BorderBrush="#262E36"
+                        BorderThickness="0,0,0,1"
+                        PreviewMouseLeftButtonDown="RowPressed"
+                        ToolTip="{Binding Label}"
+                        AutomationProperties.Name="{Binding Label}">
+                  <Grid Focusable="False">
+                    <Border x:Name="Accent"
+                            Width="2"
+                            HorizontalAlignment="Left"
+                            Background="Transparent"
+                            IsHitTestVisible="False"/>
+                    <DockPanel Margin="10,7,10,7" Focusable="False">
+                      <Border x:Name="Avatar"
+                              DockPanel.Dock="Left"
+                              Width="24"
+                              Height="24"
+                              Margin="0,0,8,0"
+                              Background="{StaticResource RoundInput}"
+                              BorderBrush="{StaticResource RoundStrokeStrong}"
+                              BorderThickness="1"
+                              SnapsToDevicePixels="True"
+                              Focusable="False">
+                        <TextBlock Text="{Binding Initial}"
+                                   Foreground="{StaticResource RoundMint}"
+                                   FontSize="11.5"
+                                   FontWeight="SemiBold"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   Focusable="False"/>
+                      </Border>
+                      <TextBlock Text="{Binding Label}"
+                                 Foreground="{StaticResource RoundInk}"
+                                 FontSize="12.5"
+                                 FontWeight="SemiBold"
+                                 VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis"
+                                 Focusable="False"/>
+                    </DockPanel>
+                  </Grid>
+                </Border>
+                <DataTemplate.Triggers>
+                  <Trigger SourceName="Row" Property="IsMouseOver" Value="True">
+                    <Setter TargetName="Row" Property="Background" Value="#25363B"/>
+                  </Trigger>
+                  <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                    <Setter TargetName="Row" Property="Background" Value="#25363B"/>
+                    <Setter TargetName="Accent" Property="Background" Value="{StaticResource RoundMint}"/>
+                    <Setter TargetName="Avatar" Property="BorderBrush" Value="{StaticResource RoundMint}"/>
+                    <Setter TargetName="Avatar" Property="Background" Value="{StaticResource RoundMintDim}"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+
+        <TextBlock x:Name="EmptyState"
+                   Text="无匹配成员"
+                   Visibility="Collapsed"
+                   Padding="12,10"
+                   FontSize="12"
+                   Foreground="{StaticResource RoundMuted}"
+                   Focusable="False"
+                   PreviewMouseLeftButtonDown="ChromePressed"/>
+      </Grid>
+    </DockPanel>
+  </Border>
+</UserControl>

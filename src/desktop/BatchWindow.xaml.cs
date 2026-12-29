@@ -36,11 +36,14 @@ internal partial class BatchWindow : Window
         }
     }
     private record Receipt(string Note,Batch? Batch);
-    private record Plan(string Token,string Action,string Details,string? Stage=null);
+    private record Plan(string Token,string Action,string Details,string? Stage=null,bool? DeleteReview=null);
     private static readonly JsonSerializerOptions options=new(){PropertyNameCaseInsensitive=true};
-    private static string Operation(string? action)=>action switch {
+    private static string Operation(string? action,bool? deleteReview=null)=>action switch {
         "start"=>"创建并切换任务分支","finish"=>"生成单提交候选分支","merge"=>"合并",
-        "cleanup"=>"删除任务分支","cancel"=>"删除空任务分支","archive"=>"仅结束跟踪",_=>"操作"
+        "cleanup"=>deleteReview switch {
+            true=>"删除任务和候选分支",false=>"仅删除任务分支",null=>"清理临时分支"
+        },
+        "cancel"=>"删除空任务分支","archive"=>"仅结束跟踪",_=>"操作"
     };
     private static Visibility Show(bool visible)=>visible?Visibility.Visible:Visibility.Collapsed;
 
@@ -113,15 +116,16 @@ internal partial class BatchWindow : Window
         Preview.IsEnabled=CancelBatch.IsEnabled=Archive.IsEnabled=Cleanup.IsEnabled=!stale;
         if(preview!=null) {
             bool merge=preview.Action=="merge",trial=preview.Stage=="trial";
+            var operation=Operation(preview.Action,preview.DeleteReview);
             Heading.Text=preview.Stage switch {
                 "trial"=>"核对试合范围","confirm"=>"审查试合结果","conflict"=>"试合发现冲突",
-                _=>merge?"审查合并":"核对本次操作　·　"+Operation(preview.Action)
+                _=>merge?"审查合并":"核对本次操作　·　"+operation
             };
             Details.Text=preview.Details;
             Back.Content=merge?"返回批次":"返回修改";
             // Keep trial and merge consent apart even on a rapid double click.
             Apply.HorizontalAlignment=trial?HorizontalAlignment.Right:HorizontalAlignment.Left;
-            Apply.Content=trial?"确认试合":"确认"+Operation(preview.Action);
+            Apply.Content=trial?"确认试合":"确认"+operation;
             Say(preview.Stage switch {
                 "trial"=>"只生成试合结果，不改分支或工作区。试合通过后仍需你审查并确认合并。预览 15 分钟内有效。",
                 "conflict"=>"未合并。请先核对冲突文件，原分支和工作区均未改动。",
@@ -132,13 +136,13 @@ internal partial class BatchWindow : Window
         } else {
             Heading.Text=batch==null?"新建 Git 批次":"Git 批次　·　"+batch.Phase;
             Preview.Content=batch?.State switch {
-                "active"=>"预览单提交候选","review"=>"审查合并","merged"=>"预览清理任务分支",
+                "active"=>"预览单提交候选","review"=>"审查合并","merged"=>"预览清理临时分支",
                 "pending"=>"核对 Git 结果",_=>"预览开工"
             };
             Details.Text=batch?.Describe()??
                 "1　开工前\n选择已有提交的本地仓库，确认工作树干净。确认后，本目录会切换到共享任务分支。\n\n"+
                 "2　派发任务\n为每席开启协作编辑并选择同一目标仓库。各席按文件存档、交接。\n\n"+
-                "3　收工后\n生成单提交候选，审查文件差异。你确认后圆桌执行本地合并，清理任务分支另行确认。";
+                "3　收工后\n生成单提交候选，审查文件差异。你确认后圆桌执行本地合并，清理临时分支另行确认。";
             Say(stale?"状态待核对，请先刷新批次。":batch?.State=="review"?
                 "点击「审查合并」查看差异。若已在其他 Git 工具中合并候选，可直接预览清理。":
                 "仅操作本机 Git，不调用模型，不推送。");
@@ -205,6 +209,7 @@ internal partial class BatchWindow : Window
         }
         var proof=(await send(command)).Deserialize<Plan>(options);
         if(proof?.Action!=action || string.IsNullOrWhiteSpace(proof.Token) || string.IsNullOrWhiteSpace(proof.Details) ||
+           (action=="cleanup")!=proof.DeleteReview.HasValue ||
            proof.Stage!=null && !(action=="merge" && proof.Stage=="trial"))
             throw new InvalidOperationException("无法核实操作预览，请刷新后重试。");
         Display(proof);

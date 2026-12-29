@@ -1,6 +1,4 @@
 using System.IO;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
@@ -35,14 +33,14 @@ public partial class RoundView
     private bool mouseHold;
     private long holdStart;
     private string? holdTicket;
+    private string? heldScope;
     private const int HoldMilliseconds=720;
 
     private bool CurrentChat=>mode=="chat" && budget is { Chat:true,Ended:false } &&
         (budget.RoundMinutes==0 || budget.Deadline>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private bool HasComposerDraft=>composerDraft.Parts.Count>0 ||
         !string.IsNullOrWhiteSpace(composerDraft.Chat) || !string.IsNullOrWhiteSpace(composerDraft.Topic);
-    private string ComposerPath(string table)=>Path.Combine(client!.DataDirectory,"round-drafts",
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(table)))+".json");
+    private string ComposerPath(string table)=>DeskPreferences.DraftPath(client!.DataDirectory,table);
     private bool HasComposerDraftFor(string table)=>HasChannelDraft(table) || (composerPeer==table?HasComposerDraft:
         unsavedDrafts.ContainsKey(table) || (client!=null && File.Exists(ComposerPath(table))));
     private bool WaitingForSession(string id)=>waiting.Any(w=>w.ChatIds?.Contains(id)==true);
@@ -58,7 +56,7 @@ public partial class RoundView
                 return false;
             // The shortcut can never silently put back a seat the user removed
             // or a wider history setting. A changed form uses normal preview.
-            try { return prior.Order.SequenceEqual(OrderKeys()); }
+            try { return SameParticipants(prior.Order,OrderKeys()); }
             catch(InvalidOperationException) { return false; } // Preview reports the invalid order.
         }
     }
@@ -266,15 +264,24 @@ public partial class RoundView
     private void BeginHold(bool mouse)
     {
         holdTicket=chatQueue?.MessageId;
+        heldScope=HoldScope();
         mouseHold=mouse;
         holdStart=Environment.TickCount64;
         ChatAction.Text="松开取消";
         holdTimer.Start();
     }
+    private string HoldScope()=>Fingerprint(new {
+        peer,mode,Active,pending,readOnly,dispatchPaused,roster=chosen.Select(s=>new {s.Key,s.Route,s.ScopeStamp}),
+        batch=Unsent().Select(p=>p.Id),quotes,Sequence.Text,history=History.SelectedIndex,
+        total=TotalLimit.Text,perSeat=SeatLimit.Text,timeout=RoundLimit.SelectedIndex,
+        continuation=Continue.IsChecked,Automatic,dynamicOrder=PauseEach.IsChecked,close=Closing.IsChecked,
+        budget?.Id,budget?.Used,budget?.Deadline
+    });
     private void CancelHold()
     {
         if(!holdTimer.IsEnabled) return;
         holdTimer.Stop();
+        heldScope=null;
         mouseHold=false;
         if(ChatHold.IsMouseCaptured) ChatHold.ReleaseMouseCapture();
         ChatFill.ScaleX=0;
@@ -297,7 +304,8 @@ public partial class RoundView
             return;
         }
         ChatFill.ScaleX=Math.Min(1,(Environment.TickCount64-holdStart)/(double)HoldMilliseconds);
-        if(ChatFill.ScaleX<1 || busy) return;
+        if(ChatFill.ScaleX<1) return;
+        if(busy || heldScope!=HoldScope()) { CancelHold();return; }
         var batch=Unsent();
         var ticket=holdTicket;
         CancelHold();
@@ -316,7 +324,6 @@ public partial class RoundView
         bool staged=chat && composerDraft.Parts.Count>0;
         StagedPane.Visibility=Shown(staged);
         if(peer!=null) Empty.Visibility=Shown(!staged && Feed.Items.Count==0);
-        Draft.Height=chat?60:84;
         Again.ToolTip="沿用原轮名单和时限，不附带未发送的消息。先预览，再确认。";
         if(!chat || readOnly) {
             ChatHold.Visibility=Visibility.Collapsed;

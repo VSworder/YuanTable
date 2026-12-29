@@ -21,11 +21,12 @@ internal sealed class CoreClient : IAsyncDisposable
     public event Action<string?>? RoundChanged;
     public event Action<string>? Disconnected;
     internal string DataDirectory { get; }
+    internal string CodexHomeNotice { get; }
 #if YUAN_PORTABLE
     internal string NodeExecutable => process.MainModule?.FileName ?? throw new IOException("无法核实 Node 路径。");
 #endif
 
-    public CoreClient(string dir)
+    public CoreClient(string dir, Func<string?>? readUserHome = null)
     {
         DataDirectory = Path.GetFullPath(dir);
         var utf8 = new UTF8Encoding(false, true);
@@ -48,10 +49,33 @@ internal sealed class CoreClient : IAsyncDisposable
         start.Environment.Remove("NODE_OPTIONS");
         start.Environment.Remove("NODE_PATH");
 #endif
+        // Explorer can predate both the user's PATH and CODEX_HOME. Give the
+        // index, hooks and session transport the same home from process start.
+        CodexHomeNotice = SupplyCodexHome(start.Environment, readUserHome ?? (() =>
+            Environment.GetEnvironmentVariable("CODEX_HOME", EnvironmentVariableTarget.User)));
         start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "core", "main.mjs"));
         start.ArgumentList.Add(dir);
         process = Process.Start(start) ?? throw new IOException("无法启动本地核心");
         reader = ReadAsync();
+    }
+
+    internal static string SupplyCodexHome(IDictionary<string, string?> child, Func<string?> readUserHome)
+    {
+        const string key = "CODEX_HOME";
+        if (child.TryGetValue(key, out var inherited) && !string.IsNullOrEmpty(inherited)) return "";
+        string? home;
+        try { home = readUserHome(); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            return "无法读取 Windows 用户变量 CODEX_HOME，当前使用默认目录。";
+        }
+        if (string.IsNullOrEmpty(home)) return "";
+        // Never turn a relative, device or network path into a discovery root.
+        if (!Path.IsPathFullyQualified(home) || !char.IsAsciiLetter(home[0]) ||
+            home[1] != ':' || home.AsSpan(2).IndexOfAny(":*?\"<>|") >= 0 || home.Any(char.IsControl))
+            return "Windows 用户变量 CODEX_HOME 不是有效的本机绝对路径，当前使用默认目录。";
+        child[key] = home;
+        return "会话目录取自 Windows 用户变量 CODEX_HOME。";
     }
 
     private async Task ReadAsync()

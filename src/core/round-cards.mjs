@@ -1,17 +1,54 @@
 import { randomUUID } from 'node:crypto';
 import { check } from './errors.mjs';
-import { publicSource } from './round-context.mjs';
-import { roundOpen } from './round-plan.mjs';
+import { publicSource, sharedInput } from './round-context.mjs';
+import { makePlan, roundOpen } from './round-plan.mjs';
+import { discussionTail } from './round-advisor.mjs';
 import { decision } from './round-work.mjs';
 
 export const cardHint='确需用户回答才暂停。在末尾每题一行写【询问】问题 | 甲 | 乙，或【决策】问题 | 甲 | 乙。多选加·多选，如【决策·多选】。同类至多4题，可无选项，推荐项前加*并说明理由。';
+
+// Only a local preview can request this delivery. Zero creates one decision
+// with the first ticket. A positive number reuses the exact public board entry.
+export function announceDecision(t,c,chat) {
+  const source=c.announce;
+  check(Number.isSafeInteger(source) && source>=0 && t.mode!=='execute' && !t.dispatchPaused &&
+    c.strategy==='fixed' && !c.pauseEach && !c.close && c.extend===undefined && c.work==null &&
+    Array.isArray(c.order) && c.order.length && new Set(c.order).size===c.order.length,
+    '传达决定仅限闲聊和议题，请按名单每席一次重新预览。');
+  const scope=sharedInput(t,{...c,history:'selected'});
+  let input;
+  if(source) {
+    const post=t.posts[source-1];
+    check(publicSource(t,source) && post.author==='user' && post.kind==='decision' &&
+      !chat && c.text==null && !scope.quotes.length,'请单独选择本桌的一条用户决定，不会附带草稿或其他引用。');
+    const answered=new Set(t.posts.filter(p=>p.kind==='decisionReply' && p.replyTo===source &&
+      !p.private && !p.withdrawn).map(p=>p.author));
+    for(const key of c.order) {
+      check(!answered.has(key),'名单中已有成员回应过这条决定，请只选择尚未回应的成员。');
+      check(!t.ignored?.[key]?.includes(source),'该席已放弃这条决定的回执，请先在原窗口核对，未重发。');
+    }
+  } else {
+    const text=chat?.text??(typeof c.text==='string'?c.text.trim():'');
+    check(text && text.length<=1200 && !text.includes('\0'),'请填写 1 到 1200 字的决定。');
+    input={author:'user',kind:'decision',text,sources:scope.quotes,announced:true};
+    if(chat) input.chatIds=chat.chatIds;
+  }
+  const plan=makePlan(t,{...c,close:false,pauseEach:false});
+  const number=source || t.posts.length+1;
+  plan.announcement={source,number};
+  // Everyone gets the reviewed decision and the same explicitly selected
+  // quotes. No previous replies, ambient history or other members' votes.
+  plan.scope={...scope,only:[...scope.quotes,number]};
+  if(t.mode==='chat') plan.budget.chat=true;
+  return {plan,input};
+}
 
 // Only a complete trailing group can pause a discussion. Never infer options
 // from prose, quoted messages, fenced examples or a scheduler's status tag.
 export function parseQuestions(text) {
   const questions=[];
   let kind,fence;
-  for(const raw of text.split(/\r?\n/)) {
+  for(const raw of discussionTail(text).body.split(/\r?\n/)) {
     const line=raw.trimEnd();
     if(fence) {
       const end=line.trimStart();
@@ -45,6 +82,9 @@ export function pauseForCard(t,plan,step) {
   const parsed=parseQuestions(post.text);
   if(!parsed) return;
   const card=t.card={...parsed,id:randomUUID(),source:t.posts.length,openedAt:Date.now(),round:b.id};
+  // Resuming a discussion only needs the remaining speakers. A decision
+  // preview should also include the people who have already spoken.
+  if(card.kind==='decision' && plan) card.recipients=[...(plan.participants??new Set(plan.order))];
   if(roundOpen(b) && b.used<b.limit && !b.ended && post.kind!=='closing') {
     const auto=plan?.auto;
     const order=auto?[...plan.participants].filter(k=>(b.counts[k]??0)<b.perSeat):

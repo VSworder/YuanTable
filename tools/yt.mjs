@@ -8,12 +8,21 @@ import { editCommand } from '../src/core/yt.mjs';
 const usage=`YuanTable · 会外求助
 node tools/yt.mjs ask --to "目标提示" --text "问题"
 node tools/yt.mjs ask --to "目标提示" --stdin
+node tools/yt.mjs meet --to "希望谁参加" --text "短会议题"
 node tools/yt.mjs status H-编号
 
 可选 --dir 数据目录，默认值为工程 Release 下的 simulation-data。
 问题最多 3000 字，--stdin 从标准输入读取 UTF-8 正文。
 草案在本机保存，24 小时内由用户打开目标桌的“会外求助”选择接收人并确认。
-只咨询一次。状态查询不提供原会话信息或答复正文。
+ask 只咨询一次。meet 提议另开短会，用户指定成员及收件席后才可发送。
+目标文字不绑定身份。状态查询不提供原会话信息或答复正文。
+
+原窗口发短讯请用「通讯录 → 通讯录短讯」显示的完整命令。双方须有正式身份牌，无需同桌。
+在已绑定的原会话里用 --consult list 查名单，再用 --consult 联系人码 "单行问题" 等一次答复。
+每轮最多一人一次。只传本次问题，不转发私聊记录。失败后回工作台核对，不重投。
+
+单次任务明确允许短会时，按派发指令使用 --task 前缀。
+meet "2,3" "问题" 只邀请批准范围内的席位。result 取回本任务的短会答复，result wait 可等候通知。
 
 协作编辑仅使用本轮派发指令中的 --task 参数。
 edit 文件... 申请编辑权，locks 查看占用，commit 文件... 按文件申请 Git 提交权，
@@ -40,13 +49,13 @@ async function run(argv) {
     const dir=fileURLToPath(new URL('../artifacts/bin/YuanTable/release/simulation-data/',import.meta.url));
     return console.log(JSON.stringify(await editCommand(argv,dir)));
   }
-  const op=argv.shift(),opts=new Map();
+  const op=argv.shift(),opts=new Map(),proposal=op==='ask' || op==='meet';
   let id;
   while(argv.length) {
     let arg=argv.shift();
     if(arg==='--data-dir') arg='--dir';
     if(op==='status' && !arg.startsWith('--') && !id) { id=arg;continue; }
-    if(opts.has(arg) || !(arg==='--dir' || (op==='ask' && ['--to','--text','--stdin'].includes(arg))))
+    if(opts.has(arg) || !(arg==='--dir' || (proposal && ['--to','--text','--stdin'].includes(arg))))
       throw Error('不支持的参数或参数重复。\n'+usage);
     if(arg==='--stdin') { opts.set(arg,true);continue; }
     const value=argv.shift();
@@ -55,8 +64,8 @@ async function run(argv) {
   }
   const dir=opts.has('--dir')?resolve(opts.get('--dir')):
     fileURLToPath(new URL('../artifacts/bin/YuanTable/release/simulation-data/',import.meta.url));
-  if(op==='ask' && opts.has('--to') && opts.has('--text')!==opts.has('--stdin')) {
-    const result=proposeHelp(dir,opts.get('--to'),opts.get('--text')??await readInput());
+  if(proposal && opts.has('--to') && opts.has('--text')!==opts.has('--stdin')) {
+    const result=proposeHelp(dir,opts.get('--to'),opts.get('--text')??await readInput(),op==='meet');
     console.log(JSON.stringify({...result,note:'已提交草案，未发送。请在目标桌打开“会外求助”预览并确认。'}));
   } else if(op==='status' && id) {
     const result=helpStatus(dir,id);

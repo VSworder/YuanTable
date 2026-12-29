@@ -5,9 +5,11 @@
   <DockPanel Margin="24">
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,15">
       <Button DockPanel.Dock="Right" IsCancel="True" Content="返回" MinWidth="76"/>
-      <TextBlock Text="工作台" FontWeight="SemiBold" FontSize="21"/>
+      <TextBlock x:Name="Heading" Text="工作台" FontWeight="SemiBold" FontSize="21"/>
     </DockPanel>
-    <TextBlock DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Text="点一项回到对应圆桌。打开详情不会发送消息或处理审批。" TextWrapping="Wrap" Margin="0,0,0,10"/>
+    <TextBlock x:Name="Hint" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Text="点一项回到对应圆桌。打开详情不会发送消息或处理审批。" TextWrapping="Wrap" Margin="0,0,0,10"/>
+    <Button x:Name="Quit" DockPanel.Dock="Bottom" Content="仍要完全退出" HorizontalAlignment="Right"
+            Visibility="Collapsed" Padding="18,6" Margin="0,14,0,0" Click="QuitClicked"/>
     <Grid>
       <TextBlock x:Name="ClearNote" Text="目前没有待办或进行中的任务" HorizontalAlignment="Center" Foreground="{StaticResource Muted}"/>
       <ScrollViewer VerticalScrollBarVisibility="Auto">

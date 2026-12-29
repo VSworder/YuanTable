@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { check, CommandError } from './errors.mjs';
 import { findCodex } from './codex-session.mjs';
 import { inspectSidecar, applySidecar } from './sidecar-setup.mjs';
-import { inspectHooks, applyHooks } from './hook-setup.mjs';
+import { applyHooks, codexMeetingTrust } from './hook-setup.mjs';
+import { effectiveHook, pluginStatus, previewPlugin, applyPlugin } from './plugin-setup.mjs';
 import { hookAdapters } from './task-hook.mjs';
 
 const local=p=>typeof p==='string' && path.isAbsolute(p) && !/^[\\/]{2}|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(p) &&
@@ -73,6 +74,7 @@ const failure={
 export class LocalAccess {
   constructor(dir,{base=path.resolve(import.meta.dirname,'..'),home=os.homedir(),env=process.env}={}) {
     this.settingsFile=path.join(dir,'local-access.json');
+    this.dataDir=dir;
     this.base=base;
     this.env=env;
     this.home=home;
@@ -87,7 +89,10 @@ export class LocalAccess {
     return {prefs,codex,agy};
   }
   hook(id) {
-    return hookAdapters.has(id)?inspectHooks(id,this):null;
+    return hookAdapters.has(id)?effectiveHook(id,this):null;
+  }
+  meetingTrust(exe,cwd,hook,approval) {
+    return codexMeetingTrust({exe,cwd,hook,approval,env:{...this.env,CODEX_HOME:this.codexHome}});
   }
   inspect() {
     const {prefs,codex,agy}=this.discover();
@@ -157,7 +162,8 @@ export class LocalAccess {
         const {name,installed,guarded,approval,problem,configFile}=this.hook(id);
         return {id,name,installed,guarded:!!guarded,approval:!!approval,problem,configFile};
       });
-      return {...data,hooks,connected:!!wire.connected,notice:notes.filter(Boolean).join('\n')};
+      const plugins=Array.from(hookAdapters.keys(),id=>pluginStatus(id,this));
+      return {...data,hooks,plugins,connected:!!wire.connected,notice:notes.filter(Boolean).join('\n')};
     };
     if(c.op==='access.status') return show(s);
     check(!rounds.busy,'发言或核对进行中，请结束后再更改本机接入。');
@@ -174,9 +180,28 @@ export class LocalAccess {
       return show(this.inspect().result,'仅保存了圆桌的程序路径。没有安装、启用或更新任何组件。');
     }
     const action=c.action;
+    const pluginChange=typeof action==='string' && /^plugin\.(codex|agy)\.(save|activate|remove)$/.exec(action);
+    if(pluginChange) {
+      const [,id,op]=pluginChange;
+      if(c.op==='access.preview') {
+        const token=randomUUID();
+        const {features,revision,detail,confirmLabel}=previewPlugin(id,op,c.features,this);
+        this.review={token,action,revision,features,expires:Date.now()+120000};
+        return {token,detail,confirmLabel};
+      }
+      check(c.op==='access.apply' && c.confirmed===true && previous && previous.token===c.token &&
+        previous.action===action && Date.now()<previous.expires,'请重新预览插件变更。');
+      return applyPlugin(id,op,previous.features,this,previous.revision,()=>!rounds.busy)
+        .then(notice=>{rounds.review=null;return show(this.inspect().result,notice);})
+        .catch(e=>{
+          if(e instanceof CommandError) throw e;
+          throw new CommandError('ACCESS','无法完成插件变更，请核对本机目录与备份。');
+        });
+    }
     const change=typeof action==='string' && /^hook\.([a-z]+)\.(enable|remove)$/.exec(action);
     if(change) {
       const id=change[1], enable=change[2]==='enable', info=this.hook(id);
+      check(!hookAdapters.has(id) || !pluginStatus(id,this).live,'请在插件中调整执行功能。');
       check(info && !info.problem && info.revision && info.installed!==enable,
         info?.problem || '执行钩子状态已变化或不可用，请重新检测。');
       if(c.op==='access.preview') {

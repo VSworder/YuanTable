@@ -67,7 +67,7 @@
         <TextBlock x:Name="Meta" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
         <TextBlock Grid.Row="1" x:Name="Target" Margin="0,5,0,8" TextTrimming="CharacterEllipsis"/>
         <TextBox Grid.Row="2" x:Name="Question" AutomationProperties.Name="外部问题原文"/>
-        <TextBlock Grid.Row="3" Text="由你选择本桌接收席位" Margin="0,11,0,6" Foreground="{StaticResource Mint}"/>
+        <TextBlock Grid.Row="3" x:Name="RecipientHint" Text="由你选择本桌接收席位" Margin="0,11,0,6" Foreground="{StaticResource Mint}"/>
         <ComboBox Grid.Row="4" x:Name="Recipient" SelectionChanged="SelectRecipient"
                   AutomationProperties.Name="本次唯一接收席">
           <ComboBox.ItemTemplate>

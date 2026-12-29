@@ -15,7 +15,31 @@ internal partial class AccessWindow : Window
         string CodexHome,string AgyHome,bool CodexIndex,bool AgyIndex,string SettingsFile,
         bool Installed,bool Enabled,bool Available,bool Matched,bool Connected,string ConfigFile,
         string ComponentDir,string BackupDir,string InstalledBase,string Base,string Node,string Problem,
-        bool CanEnable,bool CanDisable,bool CanUninstall,string Notice,Hook[]? Hooks=null);
+        bool CanEnable,bool CanDisable,bool CanUninstall,string Notice,Hook[]? Hooks=null,Plugin[]? Plugins=null);
+    private sealed class Plugin
+    {
+        public string Id {get;init;}="";
+        public string Name {get;init;}="";
+        public string Problem {get;init;}="";
+        public int Generation {get;init;}
+        public bool Live {get;init;}
+        public bool Pending {get;init;}
+        public bool Observed {get;init;}
+        public bool Legacy {get;init;}
+        public bool Participant {get;set;}
+        public bool Execution {get;set;}
+        public bool Approval {get;set;}
+        public bool Ready=>string.IsNullOrWhiteSpace(Problem);
+        public string Summary=>Name+"　·　"+(!Ready?Problem:Pending?
+            (Observed?"已检测到插件写前事件，可核对交接":"旧钩子仍在工作。请在原程序核对信任，重新加载并使用一次工具，再点重新检测。"):
+            Live?"插件已登记，加载和信任请在原程序核对":Generation==1?"参会插件可升级":Legacy?"独立钩子可迁移":"未安装");
+        public string Label=>Live?"保存功能…":Generation==1 || Legacy?"升级并迁移…":"安装插件…";
+        public string Save=>"plugin."+Id+".save";
+        public string Activate=>"plugin."+Id+".activate";
+        public string Remove=>"plugin."+Id+".remove";
+        public Visibility Handover=>Pending?Visibility.Visible:Visibility.Collapsed;
+        public Visibility Installed=>Live?Visibility.Visible:Visibility.Collapsed;
+    }
     private record Hook(string Id,string Name,bool Installed,string Problem,string ConfigFile,bool Guarded=false,bool Approval=false)
     {
         public bool CanChange=>string.IsNullOrWhiteSpace(Problem);
@@ -31,6 +55,7 @@ internal partial class AccessWindow : Window
     }
     private record Approval(string Action,string Token);
     private readonly Func<object,Task<JsonElement>> send;
+    private readonly string codexHomeNotice;
     private State? current;
     private Approval? approval;
     private string codex="", agy="";
@@ -38,9 +63,10 @@ internal partial class AccessWindow : Window
     internal bool Changed {get;private set;}
     private bool Dirty=>current!=null && (codex!=current.CodexOverride || agy!=current.AgyOverride);
 
-    internal AccessWindow(Func<object,Task<JsonElement>> send)
+    internal AccessWindow(Func<object,Task<JsonElement>> send,string codexHomeNotice)
     {
         this.send=send;
+        this.codexHomeNotice=codexHomeNotice;
         InitializeComponent();
         Height=Math.Min(Height,SystemParameters.WorkArea.Height);
         Width=Math.Min(Width,SystemParameters.WorkArea.Width);
@@ -93,7 +119,10 @@ internal partial class AccessWindow : Window
         Problem.Text=s.Problem;
         Problem.Visibility=problem?Visibility.Visible:Visibility.Collapsed;
         HookRows.ItemsSource=s.Hooks;
-        HookPanel.Visibility=s.Hooks is {Length:>0}?Visibility.Visible:Visibility.Collapsed;
+        var unified=s.Plugins is {Length:>0};
+        PluginRows.ItemsSource=s.Plugins;
+        PluginPanel.Visibility=unified?Visibility.Visible:Visibility.Collapsed;
+        HookPanel.Visibility=!unified && s.Hooks is {Length:>0}?Visibility.Visible:Visibility.Collapsed;
         Enable.Content=!s.Installed?"安装并启用…":migration?"迁移并启用…":!s.Matched?"更新并启用…":"启用…";
         Locations.Text=string.Join("\n",new[] {
             "Codex 数据目录　"+s.CodexHome,"反重力数据目录　"+s.AgyHome,
@@ -130,6 +159,7 @@ internal partial class AccessWindow : Window
     {
         var s=current!;
         ProgramPath(CodexState,CodexPath,codex,s.CodexOverride,s.Codex,s.CodexIndex,"codex.exe");
+        if(codexHomeNotice.Length>0) CodexState.Text+="\n"+codexHomeNotice;
         ProgramPath(AgyState,AgyPath,agy,s.AgyOverride,s.Agy,s.AgyIndex,"Antigravity.exe 或 language_server.exe");
         AutoCodex.IsEnabled=codex!="";
         AutoAgy.IsEnabled=agy!="";
@@ -139,6 +169,7 @@ internal partial class AccessWindow : Window
         Disable.IsEnabled=!Dirty && s.CanDisable;
         Uninstall.IsEnabled=!Dirty && s.CanUninstall;
         HookRows.IsEnabled=!Dirty;
+        PluginRows.IsEnabled=!Dirty;
         PathHint.Text=Dirty?"路径尚未保存。已有组件需另行确认更新后才会使用新路径。":
             "保存路径只影响圆桌。已有组件需要另行确认更新。";
     }
@@ -184,13 +215,15 @@ internal partial class AccessWindow : Window
         if(!button.IsEnabled || Dirty || approval!=null) return;
         var action=(string)button.Tag;
         await Run("正在核对本机接入变更…",async()=>{
-            var data=await send(new {op="access.preview",action});
+            var data=await send(button.DataContext is Plugin p?
+                new {op="access.preview",action,features=new {participant=p.Participant,execution=p.Execution,approval=p.Execution && p.Approval}}:
+                (object)new {op="access.preview",action});
             var token=data.GetProperty("token").GetString();
             var detail=data.GetProperty("detail").GetString();
             var label=data.GetProperty("confirmLabel").GetString();
             if(string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(detail) || string.IsNullOrWhiteSpace(label))
                 throw new InvalidDataException("变更预览不完整，请重新检测。");
-            ReviewTitle.Text=button.DataContext is Hook hook?
+            ReviewTitle.Text=button.DataContext is Plugin item?"核对插件变更　·　"+item.Name:button.DataContext is Hook hook?
                 "核对执行钩子　·　"+hook.ActionName.TrimEnd('…'):
                 "核对反重力组件变更　·　"+button.Content.ToString()!.TrimEnd('…');
             Detail.Text=detail;

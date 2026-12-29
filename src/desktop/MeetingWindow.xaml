@@ -1,0 +1,39 @@
+<Window x:Class="YuanTable.MeetingWindow" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="短会范围" Width="680" Height="570" MinWidth="560" MinHeight="460"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+        FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="{StaticResource Ink}" Background="#14191E">
+  <Grid Margin="22,18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+    <TextBlock x:Name="Scope" Grid.Row="1" Margin="0,9,0,14" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+    <Border Grid.Row="2" BorderThickness="1" BorderBrush="{StaticResource Stroke}" Background="#191F25">
+      <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <StackPanel x:Name="Rows" AutomationProperties.Name="本次可邀请的成员"/>
+      </ScrollViewer>
+    </Border>
+    <StackPanel x:Name="TaskOptions" Grid.Row="3" Margin="0,14,0,0">
+      <StackPanel Orientation="Horizontal">
+        <TextBlock Text="最多邀请" VerticalAlignment="Center"/>
+        <ComboBox x:Name="Limit" Width="78" Margin="10,0" AutomationProperties.Name="最多邀请人数" SelectionChanged="LimitChanged"/>
+        <TextBlock Text="席　·　每席各回应一次" VerticalAlignment="Center" Foreground="{StaticResource Muted}"/>
+      </StackPanel>
+      <CheckBox x:Name="Wake" Foreground="{StaticResource Ink}" Margin="0,12,0,0" Checked="WakeChanged" Unchecked="WakeChanged"
+                Content="收工时仍未查收，允许回传原会话一次（另计 1 次）"/>
+    </StackPanel>
+    <StackPanel Grid.Row="4" Margin="0,14,0,0">
+      <TextBlock x:Name="Count" TextWrapping="Wrap" Foreground="{StaticResource Mint}"/>
+      <TextBlock Text="成员能看到本题和前面各席的短会发言。保留原生权限与记录，已投递的消息无法撤回。"
+                 TextWrapping="Wrap" Foreground="#EDBB82" Margin="0,5,0,0"/>
+    </StackPanel>
+    <DockPanel Grid.Row="5" LastChildFill="False" Margin="0,18,0,0">
+      <Button DockPanel.Dock="Right" x:Name="Preview" Content="核对名单与次数" Style="{StaticResource Primary}" Click="PreviewClicked"/>
+      <Button DockPanel.Dock="Right" Content="返回" IsCancel="True" Margin="0,0,10,0"/>
+      <Button x:Name="Remove" Content="取消短会授权" Click="RemoveClicked" Visibility="Collapsed"/>
+    </DockPanel>
+  </Grid>
+</Window>

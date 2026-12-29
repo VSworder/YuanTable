@@ -11,7 +11,7 @@ public partial class MainWindow : Window
 {
     private CoreClient? client;
     private JsonElement? snapshot;
-    private bool online, busy, refreshing, closing;
+    private bool online, busy, refreshing, closing, openingInbox;
     private long notified, displayed;
     private string directory = "";
 
@@ -20,31 +20,66 @@ public partial class MainWindow : Window
         InitializeComponent();
         Chat.CaptionChanged += UpdateCaption;
         Round.CaptionChanged += UpdateCaption;
-        Round.TablesChanged += Chat.UpdateTables;
+        Round.TablesChanged += rows=>{
+            Chat.UpdateTables(RecentTable.Messages(rows));
+            UpdateInboxBadge(rows);
+        };
         UpdateCaption();
         Chat.OpenRounds.Click += (_,_)=>OpenRound(null);
         Chat.StartRound.Click += (_,_)=>OpenRound(null);
         Chat.TableSelected += OpenRound;
         Chat.GlobalDesk.Click += OpenInbox;
         Round.ShelfInbox.Click += OpenInbox;
-        Chat.AddressBook.Click += async (_,_)=>{
-            if(!online || busy || Chat.Busy || Round.Busy) return;
-            ShowPage(Round);
-            await Round.LoadAsync();
-            if(Round.Visibility==Visibility.Visible && online && !Round.Busy) Round.OpenMembers();
-        };
+        Round.Rail.GlobalDesk.Click += OpenInbox;
+        Chat.AddressBook.Click += OpenAddressBook;
+        Round.ShelfContacts.Click += OpenAddressBook;
         Chat.Access.Click += OpenAccess;
         Round.Access.Click += OpenAccess;
-        Round.Back.Click += async (_,_) => {
-            ShowPage(Chat);
-            await Chat.ReturnToMessagesAsync();
-        };
+        Round.Rail.Access.Click += OpenAccess;
+        Round.Rail.Messages.Foreground=(Brush)FindResource("Mint");
+        Round.Rail.Messages.Click += ReturnToMessages;
+        Round.Back.Click += ReturnToMessages;
         Chat.Workbench.Click += (_,_) => ShowPage(Bench);
         Chat.Retry.Click += SyncClicked;
         LeftDesk.Init("A", RunAsync);
         RightDesk.Init("B", RunAsync);
         Filter.ItemsSource = new[] { "全部会场", "只看甲桌", "只看乙桌" };
         Filter.SelectedIndex = 0;
+    }
+
+    private async void ReturnToMessages(object sender,RoutedEventArgs e)
+    {
+        if(closing || Chat.Busy || !Round.Back.IsEnabled) return;
+        // The existing Back handler already saves drafts and stops this table's timer.
+        if(sender==Round.Rail.Messages) Round.LeaveTableView();
+        ShowPage(Chat);
+        await Chat.ReturnToMessagesAsync();
+    }
+
+    private void UpdateInboxBadge(RecentTable[]? overview)
+    {
+        // Same per-desk de-duplication as the inbox and tray. No new polling, no
+        // notices triggered here, and no disclosure of hidden meeting titles.
+        int count=overview==null?0:DeskInbox.Targets(overview).Count(t=>t.Issue.Alert!=null);
+        Chat.Rail.ShowAlerts(count);
+        Round.Rail.ShowAlerts(count);
+        var button=Round.ShelfInbox;
+        button.Content=overview==null?"待办未同步":count>0?"待办 "+(count>99?"99+":count.ToString()):"工作台";
+        button.ToolTip=overview==null?"重新连接后再核对工作台":Round.Rail.GlobalDesk.ToolTip;
+        button.Foreground=count>0?Brushes.SandyBrown:(Brush)FindResource("Muted");
+        button.Background=count>0?(Brush)FindResource("Panel"):Brushes.Transparent;
+        button.BorderBrush=count>0?Brushes.SandyBrown:(Brush)FindResource("Stroke");
+    }
+
+    private async void OpenAddressBook(object sender,RoutedEventArgs e)
+    {
+        if(!online || closing || busy || Chat.Busy || Round.Busy) return;
+        if(Round.Visibility==Visibility.Visible) {
+            if(!Round.Back.IsEnabled) return;
+            Round.LeaveTableView();
+            ShowPage(Chat);
+        }
+        await Chat.OpenAddressBookAsync(Round);
     }
 
     private void ShowPage(FrameworkElement page)
@@ -104,7 +139,7 @@ public partial class MainWindow : Window
             return;
         }
         var connection=client;
-        var window=new AccessWindow(connection.SendAsync) { Owner=this };
+        var window=new AccessWindow(connection.SendAsync,connection.CodexHomeNotice) { Owner=this };
         window.ShowDialog();
         if(window.Changed && !closing && online && client==connection && Round.Visibility==Visibility.Visible)
             Round.Refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -119,23 +154,27 @@ public partial class MainWindow : Window
 
     private async void OpenInbox(object sender,RoutedEventArgs e)
     {
-        if(!online || busy || client==null || Chat.Busy || Round.Busy) return;
+        if(openingInbox || closing || !online || busy || client==null || Chat.Busy || Round.Busy || HasDialog()) return;
+        if(!Round.CanNavigateFromNotice) { Round.NoticeBlocked(); return; }
         var source=client;
         var page=Round.Visibility;
+        openingInbox=true;
         try {
-            var result=await source.SendAsync(new {op="round.recent"});
-            if(client!=source || closing || Round.Visibility!=page) return;
-            var inbox=new DeskInbox(RecentTable.Read(result,source.DataDirectory)) {Owner=this};
+            var result=await source.SendAsync(new {op="round.recent",forInbox=true});
+            if(client!=source || closing || Round.Visibility!=page || HasDialog() || !Round.CanNavigateFromNotice) return;
+            var tables=RecentTable.Read(result,source.DataDirectory);
+            UpdateInboxBadge(tables);
+            var inbox=new DeskInbox(tables) {Owner=this};
             Round.TablesChanged+=inbox.UpdateTables;
             try {
                 if(inbox.ShowDialog()!=true) return;
             } finally { Round.TablesChanged-=inbox.UpdateTables; }
-            if(inbox.Selection is not { } target || client!=source || closing) return;
+            if(inbox.Selection is not { } target || client!=source || closing || !Round.CanNavigateFromNotice) return;
             ShowPage(Round);
             await Round.LocateAsync(target.Peer,target.Issue);
         } catch(Exception error) {
             if(!closing) MessageBox.Show(this,error.Message,"无法打开工作台",MessageBoxButton.OK,MessageBoxImage.Warning);
-        }
+        } finally { openingInbox=false; }
     }
 
     private void BackClicked(object sender, RoutedEventArgs e)
@@ -175,6 +214,10 @@ public partial class MainWindow : Window
             await RefreshAsync();
             await Chat.ConnectAsync(connection, dir);
             Round.Connect(connection);
+            if(tray!=null) {
+                ResetTray();
+                await Round.RefreshShelfAsync();
+            }
         }
         catch (Exception ex) { Offline(ex.Message); }
         finally { Unlock(); }
@@ -183,6 +226,11 @@ public partial class MainWindow : Window
     private void Offline(string message)
     {
         online = false;
+        UpdateInboxBadge(null);
+        ResetTray();
+        if(tray!=null && !IsVisible && (!tray.Ensure(TrayTip) ||
+            traySettings.Notifications && !tray.Notify("YuanTable","本地核心已断开，打开圆桌核对待办。")))
+            ShowWithoutActivation();
         Chat.Disconnect(message);
         Round.Disconnect(message);
         Indicator.Fill = Brushes.LightSalmon;
@@ -305,6 +353,7 @@ public partial class MainWindow : Window
     internal async Task StopAsync()
     {
         closing = true;
+        DetachTray();
         Round.SaveLocalState();
         Chat.Disconnect("正在退出");
         Round.Disconnect("正在退出");
@@ -312,15 +361,56 @@ public partial class MainWindow : Window
         if (client!=null) await client.DisposeAsync();
     }
 
+    private async Task<DeskInbox.Target[]> ExitRowsAsync()
+    {
+        var rows=lastOverview;
+        var source=client;
+        var extra=new List<DeskInbox.Target>();
+        void Add(string title,string label)=>extra.Add(new("",title,new("running",label)));
+        if(online && source!=null) {
+            try {
+                var state=await source.SendAsync(new {op="round.recent",forInbox=true});
+                if(source!=client) throw new InvalidOperationException("核心已切换。");
+                rows=RecentTable.Read(state,source.DataDirectory);
+            } catch(Exception) { Add("状态未知","待办刷新失败，请重开后核对"); }
+        } else Add("核心已断开","无法核实全部待办");
+        if(!LeftDesk.Idle || !RightDesk.Idle || Chat.HasActive) Add("本地模拟","仍在运行");
+        if(Round.DraftWriteFailed) Add("本机草稿","保存失败，退出可能丢失未发内容");
+        return [..TrayInbox.ExitRows(rows),..extra];
+    }
+
     private async void WindowClosing(object? sender, CancelEventArgs e)
     {
         if (closing) return;
         e.Cancel = true;
+        if(reviewingExit) return;
+        bool quit=exitRequested;
+        exitRequested=false;
+        if(!quit && tray!=null && traySettings.CloseToTray && lastTip!=null) { HideToTray();return; }
         if (busy || Chat.Busy || Round.Busy) { MessageBox.Show(this,"正在同步，请稍后退出。"); return; }
-        if ((!LeftDesk.Idle || !RightDesk.Idle || Chat.HasActive || Round.AnyActive) && MessageBox.Show(this,
-            "还有圆桌正在运行或排队。退出会中断运行，未发出的排队项不会自动恢复，已发送的调用可能仍会计费。重启后先核对回执。仍要退出吗？",
-            "退出圆桌", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
-        await StopAsync();
-        Application.Current.Shutdown();
+        reviewingExit=true;
+        try {
+            await System.Windows.Threading.Dispatcher.Yield();
+            Round.SaveLocalState();
+            var pending=await ExitRowsAsync();
+            if(pending.Length>0) {
+                var review=new DeskInbox(pending){Owner=this};
+                if(review.ShowDialog()!=true) return;
+                var latest=await ExitRowsAsync();
+                if(latest.Except(pending).Any()) {
+                    MessageBox.Show(this,"有新的在途任务或待办，退出前请重新核对。","圆桌状态有变");
+                    return;
+                }
+            }
+            if(closing || busy || Chat.Busy || Round.Busy || HasDialog()) return;
+            await StopAsync();
+            Application.Current.Shutdown();
+        } catch(Exception ex) {
+            MessageBox.Show(this,ex.Message,"退出圆桌时发生错误");
+            if(closing) Application.Current.Shutdown(1);
+        } finally {
+            reviewingExit=false;
+            if(!closing) TryNotify();
+        }
     }
 }

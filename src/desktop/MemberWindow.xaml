@@ -37,13 +37,22 @@
   </Window.Resources>
   <DockPanel Margin="20">
     <DockPanel DockPanel.Dock="Top" Margin="0,0,0,16">
-      <Button DockPanel.Dock="Right" Content="完成" IsCancel="True" Padding="18,0"/>
+      <Button x:Name="Done" DockPanel.Dock="Right" Content="完成" IsCancel="True" Padding="18,0"/>
       <TextBlock x:Name="Heading" FontSize="19" FontWeight="SemiBold" Foreground="{StaticResource Mint}"/>
     </DockPanel>
+    <Expander x:Name="DirectPanel" Header="通讯录短讯" DockPanel.Dock="Top" Margin="0,0,0,12">
+      <StackPanel Margin="0,8,0,0">
+        <TextBlock x:Name="DirectHint" Foreground="{StaticResource Mint}" TextWrapping="Wrap"/>
+        <TextBlock Text="在已接入写前钩子的原窗口用下方命令查名字。每轮可问一人一次，会消耗对方额度。仅传本次问题和回复，保留本机记录，异常请到工作台核对。"
+                   Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,5,0,6"/>
+        <TextBox x:Name="ConsultCommand" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="70"
+                 VerticalScrollBarVisibility="Auto" AutomationProperties.Name="通讯录短讯查名单命令"/>
+      </StackPanel>
+    </Expander>
     <TextBlock x:Name="Notice" DockPanel.Dock="Bottom" Margin="0,12,0,0" TextWrapping="Wrap" Foreground="SandyBrown"/>
     <Grid>
-      <Grid.ColumnDefinitions><ColumnDefinition Width="0.95*"/><ColumnDefinition Width="20"/><ColumnDefinition Width="1.05*"/></Grid.ColumnDefinitions>
-      <DockPanel>
+      <Grid.ColumnDefinitions><ColumnDefinition x:Name="CandidateWidth" Width="0.95*"/><ColumnDefinition x:Name="CandidateGap" Width="20"/><ColumnDefinition Width="1.05*"/></Grid.ColumnDefinitions>
+      <DockPanel x:Name="CandidateList">
         <ComboBox x:Name="Scope" DockPanel.Dock="Top" Height="34" AutomationProperties.Name="会话范围"/>
         <TextBlock Text="按姓名、职责、标题、引擎、工作区或编号查找" DockPanel.Dock="Top" Foreground="{StaticResource Muted}" Margin="0,10,0,5"/>
         <TextBox x:Name="Query" DockPanel.Dock="Top" AutomationProperties.Name="查找联系人"/>
@@ -98,7 +107,7 @@
                 <TextBlock Margin="0,6,0,0" Foreground="{StaticResource Muted}" TextWrapping="Wrap"
                            Text="只影响以后发送时的未读范围。其他桌默认从换绑后开始，不转交旧权限或回执。"/>
               </StackPanel>
-              <WrapPanel Margin="0,14,0,0">
+              <WrapPanel x:Name="SeatActions" Margin="0,14,0,0">
                 <Button x:Name="Invite" Style="{StaticResource Primary}" Click="InviteClicked" Margin="0,0,6,6"/>
                 <Button x:Name="Attach" Content="关联已有身份牌" Click="AttachClicked" Margin="0,0,6,6"/>
                 <Button x:Name="Change" Content="换绑会话" Click="ChangeClicked" Margin="0,0,6,6"/>

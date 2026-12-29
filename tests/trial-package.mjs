@@ -38,10 +38,15 @@ function verifyContents() {
   assert(entries.every(f=>f.isDirectory() || f.isFile()),'Only ordinary files and directories allowed');
   const names=entries.filter(f=>f.isFile()).map(f=>path.relative(base,join(f.parentPath,f.name)).split(path.sep).join('/'));
   const core=fs.readdirSync(join(import.meta.dirname,'../src/core'),{recursive:true})
-    .filter(f=>f.endsWith('.mjs') || f===path.join('relay','agy-card.ps1')).map(f=>'core/'+f.split(path.sep).join('/'));
+    .filter(f=>f.endsWith('.mjs') || f===path.join('relay','agy-card.ps1') || f===path.join('participant','SKILL.md'))
+    .map(f=>'core/'+f.split(path.sep).join('/'));
   const expected=['YuanTable.exe','YuanTable.dll','YuanTable.deps.json','YuanTable.runtimeconfig.json',
     'tools/yt.mjs',portable?'便携版说明.txt':'试用说明.txt',...core];
-  assert.equal(expected.length,52);
+  assert.equal(expected.length,60);
+  assert.ok(core.includes('core/plugin-setup.mjs'));
+  assert.ok(core.includes('core/round-cooperation.mjs'));
+  assert.ok(core.includes('core/round-coordination.mjs') && core.includes('core/round-outcomes.mjs'));
+  assert.ok(core.includes('core/round-meeting.mjs') && core.includes('core/round-consult.mjs'));
   assert.ok(core.includes('core/round-choice.mjs') && core.includes('core/round-observer.mjs'));
   assert.ok(core.includes('core/round-advisor.mjs'));
   for (const name of ['cards','chat','members','queue','sidechat','directives']) assert.ok(core.includes(`core/round-${name}.mjs`));
@@ -152,6 +157,12 @@ try {
       assert.equal(fs.readFileSync(h.configFile,'utf8').includes('task-hook.mjs'),enable);
       assert.equal(fs.readFileSync(config,'utf8'),JSON.stringify(original));
       assert(!fs.existsSync(first.componentDir));
+      if(enable) {
+        const output=execFileSync(node,[join(import.meta.dirname,'trial-meeting.mjs'),h.id],
+          {cwd:base,env,windowsHide:true,encoding:'utf8',timeout:45000});
+        assert(output.includes('one-shot notice and reply OK'));
+        console.log(output.trim());
+      }
     }
     const empty=execFileSync(node,[script,h.id],{cwd:temp,env,windowsHide:true,input:'{}',encoding:'utf8'});
     assert.deepEqual(JSON.parse(empty),{});
@@ -195,7 +206,49 @@ try {
   const {helpId}=cli('ask','--to','模拟目标','--text','试用草案');
   assert.equal(cli('status',helpId).status,'pending');
   assert.deepEqual(fs.readdirSync(join(data,'help-inbox')),[helpId+'.ask.json']);
+  const proposal=cli('meet','--to','咨询两席','--text','只提议不开会');
+  assert.equal(cli('status',proposal.helpId).status,'pending');
+  const draft=JSON.parse(fs.readFileSync(join(data,'help-inbox',proposal.helpId+'.ask.json'),'utf8'));
+  assert.equal(draft.meeting,true);
+  assert.equal(draft.text,'只提议不开会');
   assert.equal((await send('round.recent')).length,0);
+  // Exercise the desktop's real framing, including plans larger than a
+  // normal chat command. Only local, synthetic Codex index entries exist.
+  const planMembers=new Set();
+  for(const label of ['左','右']) {
+    const id=randomUUID();
+    planMembers.add(id);
+    file(join(env.CODEX_HOME,'sessions','rollout-fixture-'+id+'.jsonl'),
+      JSON.stringify({type:'session_meta',payload:{id,cwd:home,source:'cli',label}})+'\n'+
+      JSON.stringify({type:'event_msg',payload:{type:'task_complete'}})+'\n');
+  }
+  const seats=(await send('round.list')).items.filter(x=>x.harness==='codex' && planMembers.has(x.id)).map(x=>x.key);
+  assert.equal(seats.length,2);
+  const {peer}=await send('round.create',{title:'模拟协作',seats});
+  await send('round.mode',{mode:'execute',peer});
+  const {stamp}=await send('round.coop.view',{peer});
+  const spec={goal:'模拟目标',scope:'仅展示',leader:seats[0],total:40,minutes:0,
+    members:seats.map(key=>({key,cap:20,bias:'正常'})),
+    steps:Array.from({length:40},(_,i)=>({no:i+1,to:seats[i%2],goal:'模拟任务'.repeat(90),scope:'文字',
+      acceptance:'回报',locked:true,gate:i===0,review:false,after:i?[i]:[],edit:'',repo:''}))};
+  const planDraft=await send('round.coop.save',{peer,stamp,spec});
+  assert.equal(planDraft.spec.steps.length,40);
+  const review=await send('round.coop.preview',{peer,stamp:planDraft.stamp,spec});
+  const plan=await send('round.coop.approve',{peer,stamp:planDraft.stamp,token:review.token,confirmed:true});
+  assert.equal(plan.info.used,0);
+  assert.equal(plan.rows.filter(r=>r.ready).length,1);
+  const run=await send('round.coop.runPreview',{peer,stamp:plan.stamp,organize:false,parallel:true});
+  assert.match(run.detail,/剩余总次数　40/);
+  assert.match(run.detail,/人工验收/);
+  assert.match(run.detail,/预算可能不足/);
+  assert.equal((await send('round.coop.view',{peer})).info.live,false);
+  const overview=await send('round.recent',{forInbox:true});
+  assert.equal(overview.length,1);
+  assert.equal(overview[0].peer,peer);
+  assert.ok(!overview[0].coordinating && !overview[0].running);
+  assert.doesNotMatch(JSON.stringify(overview),/模拟任务|模拟目标/);
+  assert.equal((await send('round.status',{peer})).posts.length,0);
+  console.log('40-step plan approved, coordination preview and workbench verified, no dispatch');
   core.stdin.end();
   assert.equal((await closeCore)[0],0);
   console.log(edition+' '+files.length+' files verified. Isolated PATH and home, read-only discovery, hooks, preview, explicit install, signed heartbeat, disable, uninstall, CLI: OK');

@@ -36,6 +36,11 @@ public partial class RoundView
     private ChannelReview? channelReview;
     private readonly Button chatTab=new(){Content="聊天"},directiveTab=new(){Content="指令"},taskTab=new(){Content="派任务"};
     private readonly Button channelPreview=new(){Height=30,Padding=new(9,0,9,0)};
+    private readonly Button cooperation=new(){Content="协作计划",Height=27,Margin=new(6,0,0,0),Padding=new(9,0,9,0)};
+    internal readonly Button Requests=new(){Content="协作请求",Tag="requests",Height=27,Margin=new(6,0,0,0),Padding=new(9,0,9,0),
+        ToolTip="跟进文件交付、返修和跨仓回传"};
+    private CooperationWindow.SummaryInfo? planSummary;
+    private readonly TextBlock planProgress=new(){TextWrapping=TextWrapping.Wrap,FontSize=12,Margin=new(0,0,0,6),Visibility=Visibility.Collapsed};
     private readonly Button clearRecipient=new(){Content="改发全体",Height=25,Padding=new(6,0,6,0)};
     private readonly TextBlock recipients=new(){TextWrapping=TextWrapping.Wrap,MaxHeight=43,VerticalAlignment=VerticalAlignment.Center};
     private readonly TextBlock channelNote=new(){TextWrapping=TextWrapping.Wrap,FontSize=12,VerticalAlignment=VerticalAlignment.Center};
@@ -53,14 +58,15 @@ public partial class RoundView
         ExecutionChannels.Children.Add(sideStrip);
         var tabs=new WrapPanel { Margin=new(0,0,0,6) };
         foreach(var (button,kind) in new[]{(chatTab,Channel.Chat),(directiveTab,Channel.Directive),(taskTab,Channel.Task)}) {
-            button.Width=62;
+            button.Width=kind==Channel.Task?58:46;
             button.Height=29;
             button.Margin=new(0,0,4,0);
             button.FontSize=14;
             button.Click+=(_,_)=>{ if(button.IsEnabled && !busy) SwitchChannel(kind); };
             tabs.Children.Add(button);
         }
-        var mention=new Button { Content="@ 选席",Height=27,Padding=new(7,0,7,0) };
+        var mention=new Button { Content="收件人",Height=27,Padding=new(7,0,7,0),
+            ToolTip="在开头添加或移除收件人。正文里提及成员不会改变收件范围。" };
         mention.Click+=(_,_)=>{
             var menu=new ContextMenu { PlacementTarget=mention,Background=(Brush)FindResource("Panel"),
                 Foreground=(Brush)FindResource("Ink"),BorderBrush=(Brush)FindResource("Stroke") };
@@ -72,7 +78,17 @@ public partial class RoundView
             menu.IsOpen=true;
         };
         tabs.Children.Add(mention);
+        taskTab.ToolTip="单独派给一席，或先征集分工建议。已有计划请从「协作计划」继续。";
+        cooperation.ToolTip="从决定新建计划，安排分工、预算、依赖和验收";
+        cooperation.Click+=OpenCooperation;
+        Requests.Click+=WorkClicked;
+        var links=new StackPanel { Orientation=Orientation.Horizontal };
+        links.Children.Add(cooperation);
+        links.Children.Add(Requests);
+        tabs.Children.Add(links);
         ExecutionChannels.Children.Add(tabs);
+        planProgress.Foreground=(Brush)FindResource("Mint");
+        ExecutionChannels.Children.Add(planProgress);
         ExecutionChannels.Children.Add(channelEditor);
         var addresses=new DockPanel { Margin=new(0,0,0,6) };
         DockPanel.SetDock(clearRecipient,Dock.Right);
@@ -80,6 +96,7 @@ public partial class RoundView
             if(channel!=Channel.Directive || SelectedOrderNumber!=null) return;
             CurrentChannelDraft.Number=null;
             CurrentChannelDraft.Job=null;
+            ScheduleWorkDraft();
             ChannelButtons();
         };
         addresses.Children.Add(clearRecipient);
@@ -92,13 +109,18 @@ public partial class RoundView
         channelEditor.Children.Add(input);
         channelText.TextChanged+=(_,_)=>{
             if(loadingChannel || channelPeer==null || channel==Channel.Task) return;
+            if(channel==Channel.Directive) directiveReceipts.Remove((channelPeer,channel));
             var draft=CurrentChannelDraft;
             draft.Text=channelText.Text;
             draft.Keys=Address(draft.Text,chosen).Keys;
             draft.Batch=null;
             ChannelButtons();
         };
+        QuickInput.TextChanged+=(_,_)=>{
+            if(!quickLoading && quickDesk!=null) directiveReceipts.Remove((quickDesk,Channel.Task));
+        };
         channelText.PreviewKeyDown+=(_,e)=>{
+            if(e.Handled || EditorComposing(channelText,e)) return;
             if(e.Key!=Key.Enter || Keyboard.Modifiers is not (ModifierKeys.None or ModifierKeys.Control)) return;
             e.Handled=true;
             if(!e.IsRepeat) RequestChannelPreview();
@@ -128,14 +150,38 @@ public partial class RoundView
         channelPeer=null;
         channelReview=null;
         dispatchPaused=false;
+        ShowPlanProgress(null);
         sideChats=[];
         sideRows.Children.Clear();
         sideStrip.Visibility=Visibility.Collapsed;
+    }
+    private void ShowPlanProgress(CooperationWindow.SummaryInfo? plan)
+    {
+        if(planSummary==plan) return;
+        planSummary=plan;
+        planProgress.Visibility=Shown(plan!=null);
+        planProgress.ToolTip=plan?.Stop is {Length:>0} reason?reason:plan?.Reason;
+        if(plan==null) { planProgress.Text="";return; }
+        var next=plan switch {
+            {Result:"passed"}=>"已验收，待结束计划",
+            {Result:"shelved"}=>"已搁置，可继续验收",
+            {Result:"due"}=>"等你最终验收",
+            {Stage:"draft"}=>"草稿，打开计划核对分工",
+            {Waiting:>0}=>$"等你验收 {plan.Waiting} 项",
+            {Blocked:>0}=>$"等你核对 {plan.Blocked} 项",
+            {Live:true}=>"正在自主协调",
+            {Reason.Length:>0}=>"协调已暂停，请打开计划核对",
+            {Count:>0} when plan.Done==plan.Count=>"已回报，请在计划里点「核对成果」",
+            {Stop.Length:>0} or {Exhausted:true}=>"已暂停，请打开计划核对",
+            _=>"打开计划继续"
+        };
+        planProgress.Text=$"{next}　·　已完成 {plan.Done}/{plan.Count} 项　·　预算剩余 {Math.Max(0,plan.Total-plan.Used)} 次";
     }
     private void RefreshChannels(State state)
     {
         dispatchPaused=state.DispatchPaused;
         if(mode!="execute") { ResetChannels();return; }
+        ShowPlanProgress(state.Cooperation);
         bool changed=channelPeer!=peer;
         channelPeer=peer;
         if(changed) { channel=Channel.Chat;channelReview=null; }
@@ -149,9 +195,11 @@ public partial class RoundView
             // its own unchanged draft after a recipient actually gets a turn.
             if(state.Posts.Any(p=>p.Author=="user" && p.BatchId==id && !p.Withdrawn)) {
                 channelDrafts.Remove((peer!,Channel.Chat));
+                ScheduleWorkDraft();
                 if(channel==Channel.Chat) changed=true;
             } else if(state.Waiting?.Any(w=>w.BatchId==id)!=true) draft.Batch=null;
         }
+        ReconcileDirectives(state.Directives??[]);
         if(changed) LoadChannel();
     }
     private void RenderSideChats()
@@ -186,7 +234,7 @@ public partial class RoundView
         try {
             channelText.Text=CurrentChannelDraft.Text;
             channelText.CaretIndex=channelText.Text.Length;
-            channelText.AcceptsReturn=channel==Channel.Chat;
+            channelText.AcceptsReturn=true;
         } finally { loadingChannel=false; }
     }
     internal void ActivateQuickOrders()=>SwitchChannel(Channel.Task);
@@ -214,11 +262,50 @@ public partial class RoundView
         channelText.CaretIndex=channelText.Text.Length;
         channelText.Focus();
     }
+    private async void OpenCooperation(object sender,RoutedEventArgs e)=>await ShowPlanAsync();
+    private Task ShowPlanAsync(CooperationWindow.Outcome? outcome=null,int? gateInput=null)=>Run(async()=>{
+        if(client==null || peer==null || readOnly || mode!="execute")return;
+        string table=peer;
+        var data=await client.SendAsync(new{op="round.coop.view",peer=table});
+        if(peer!=table || mode!="execute" || readOnly)return;
+        var window=new CooperationWindow(client.SendAsync,table,deskTitle,data,decisions:PlanDecisions()){Owner=Window.GetWindow(this)};
+        if(outcome!=null) window.ShowCurrentOutcome(outcome);
+        else if(gateInput.HasValue) window.ShowGate(gateInput.Value);
+        else window.ShowPendingReview();
+        window.ShowWorkspace(Body);
+        await ReviewCooperation(table,window.Result,(title,body)=>
+            MessageBox.Show(Window.GetWindow(this),body,title,MessageBoxButton.OK,MessageBoxImage.Warning));
+    });
+    private async Task ReviewCooperation(string table,CooperationWindow.Delivery? plan,Action<string,string> warn)
+    {
+        if(peer!=table)return;
+        var title=deskTitle;
+        try {
+            var state=await Request(new{op="round.status",peer=table});
+            if(peer!=table)return;
+            Render(state,true);
+            if(plan!=null)
+                await PreviewWork(plan.Work,plan.Edit,plan.Repo,plan.Review,useSaved:false);
+        } catch(Exception ex) when(plan!=null) {
+            var reason=ex is TimeoutException?"等待圆桌响应超时，请检查连接后重新预览。":ex.Message;
+            Status.Text="预览失败 · "+reason;
+            warn("预览失败 · "+title,plan.Subject+"\n\n"+reason+"\n\n本次未发送，未扣次数。");
+        }
+    }
+    private async void EndMissingPlan(object sender,RoutedEventArgs e)=>await Run(async()=>{
+        if(client==null || peer==null || !readOnly || pending || Active)return;
+        var data=await client.SendAsync(new{op="round.coop.view",peer});
+        if(MessageBox.Show(Window.GetWindow(this),"这张桌有成员缺席。结束当前协作计划以便换绑？保留计划和历史记录，旧批准不再有效。",
+            "结束计划 · "+deskTitle,MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
+        await client.SendAsync(new{op="round.coop.end",peer,stamp=data.GetProperty("stamp").GetString(),confirmed=true});
+        Render(await Request(new{op="round.status",peer}),true);
+    });
     private void ChannelButtons()
     {
         bool visible=peer!=null && channelPeer==peer && mode=="execute" && edit==null && (Parallel || !Active && !pending);
         ExecutionChannels.Visibility=Shown(visible);
         if(!visible) return;
+        cooperation.IsEnabled=!busy && !readOnly && client!=null && Review.Visibility!=Visibility.Visible;
         sideStrip.IsEnabled=!busy && client!=null;
         foreach(var (tab,kind) in new[]{(chatTab,Channel.Chat),(directiveTab,Channel.Directive),(taskTab,Channel.Task)}) {
             tab.Style=(Style)FindResource(channel==kind?"ActiveTab":"ModeTab");
@@ -227,18 +314,26 @@ public partial class RoundView
         directiveTab.Foreground=DirectiveInk;
         directiveTab.BorderBrush=channel==Channel.Directive?DirectiveInk:Brushes.Transparent;
         channelEditor.Visibility=Shown(channel!=Channel.Task);
-        if(channel==Channel.Task) return;
+        if(channel==Channel.Task) {
+            if(DeliveryNote(Channel.Task,QuickInput.Text) is string receipt && !QuickLocked) {
+                QuickPreview.IsEnabled=false;
+                QuickHint.Text=receipt;
+                QuickHint.ToolTip=receipt;
+            }
+            return;
+        }
         bool command=channel==Channel.Directive;
         var draft=CurrentChannelDraft;
         var (keys,goal,error)=Address(channelText.Text,chosen);
-        if(command && SelectedOrderNumber is int number) {
+        if(command && SelectedOrderNumber is int number && DeliveryNote(channel,draft.Text)==null) {
             draft.Number=number;
             draft.Job=SelectedOrderTarget?.Id;
         }
         var selected=command && draft.Number!=null && keys.Length==0;
         var job=selected?executions.FirstOrDefault(x=>x.InputNumber==draft.Number && x.Id==draft.Job):null;
         if(error=="") {
-            if(!draft.Keys.SequenceEqual(keys)) error="原点名席位已变，请重新 @ 选席。";
+            if(command && DeliveryNote(channel,draft.Text) is string note) error=note;
+            else if(!draft.Keys.SequenceEqual(keys)) error="原点名席位已变，请重新 @ 选席。";
             else if(selected && job==null) error=$"任务 #{draft.Number} 已结束或不可用，请重新选任务或 @ 点名。";
             else if(!command && dispatchPaused) error="已暂停派发。恢复后才能发送聊天。";
             else if(!command && draft.Batch!=null) error="本条已排队，尚未投递。可改写下一条。";
@@ -247,7 +342,7 @@ public partial class RoundView
         }
         var audience=keys.Length>0?string.Join("、",keys.Select(QuickName)):job!=null?$"#{job.InputNumber} · {job.Label}":
             command?"本桌全部执行任务，先核对名单":"空闲成员，跳过忙席";
-        clearRecipient.Visibility=Shown(selected && SelectedOrderNumber==null);
+        clearRecipient.Visibility=Shown(selected && SelectedOrderNumber==null && DeliveryNote(channel,draft.Text)==null);
         recipients.Text=error!=""?error:(command?"指令 → ":"聊天 → ")+audience;
         recipients.ToolTip=recipients.Text;
         recipients.Foreground=command || error!=""?DirectiveInk:(Brush)FindResource("Mint");
@@ -260,7 +355,7 @@ public partial class RoundView
         channelPreview.Background=command?DirectiveInk:(Brush)FindResource("Mint");
         channelPreview.BorderBrush=channelPreview.Background;
         channelPreview.IsEnabled=error=="" && !busy && !readOnly && client!=null && goal.Length>0 && Body.IsEnabled;
-        channelNote.Text=command?"只调整现有任务，不追加调用":"回车预览 · 每席一次";
+        channelNote.Text=command?"仅限已有任务，不扩权、不追加调用":"回车预览 · 每席一次";
         channelNote.Foreground=(Brush)FindResource("Muted");
     }
     private void RequestChannelPreview()
@@ -289,6 +384,7 @@ public partial class RoundView
     private async Task PreviewDirective(string text,string[] targets,Execution? job,bool quick)
     {
         var input=quick?QuickInput.Text:channelText.Text;
+        if(DeliveryNote(channel,input) is string note) throw new InvalidOperationException(note);
         var response=await client!.SendAsync(new {op="round.directivePreview",peer,text,targets,messageId=job?.Id});
         if(input!=(quick?QuickInput.Text:channelText.Text)) throw new InvalidOperationException("指令已变化，请重新核对。");
         ShowChannelPreview(response,text,targets,job,quick);
@@ -375,20 +471,79 @@ public partial class RoundView
         ShowReview(action,canSend);
         channelReview=new(peer,channel,data,quick?QuickInput.Text:channelText.Text);
     }
+    // The send response records an intention. Only its own card, with every
+    // target accounted for, may consume the unchanged input on a later tick.
+    private sealed record DirectiveReceipt(string? Id,string Input,Action? ClearTask,string Note);
+    private readonly Dictionary<(string Peer,Channel Mode),DirectiveReceipt> directiveReceipts=[];
+    private string? DeliveryNote(Channel kind,string input)=>peer!=null &&
+        directiveReceipts.TryGetValue((peer,kind),out var receipt) && receipt.Input==input?receipt.Note:null;
+
+    private static string DirectiveProblem(Directive? card)
+    {
+        if(card==null || card.Targets.Length==0 || card.Targets.Any(t=>
+            t.Status is not ("待递交" or "已交给钩子" or "已响应" or "未触达")))
+            return "送达不明，请核对原窗口，勿重复发送。";
+        if(card.Targets.Any(t=>t.Status=="未触达"))
+            return "有成员未触达，已保留原文。请对照指令卡调整收件人。";
+        if(card.Targets.Any(t=>t.Status=="待递交"))
+            return "指令已登记，正在等待递交。可切回聊天。";
+        return "";
+    }
+    private void TrackDirective(ChannelReview review,Directive[] cards,Action? clearTask)
+    {
+        var key=(review.Peer,review.Mode);
+        if(!directiveReceipts.TryGetValue(key,out var receipt))return;
+        var targets=review.Data.Targets;
+        var fresh=cards.Where(c=>!directives.Any(old=>old.Id==c.Id) && c.Text==review.Data.Text &&
+            c.Targets.Length==targets.Length && c.Targets.Zip(targets).All(match=>
+                match.First.Key==match.Second.Key && match.First.MessageId==match.Second.MessageId &&
+                match.First.Number==match.Second.Number)).Take(2).ToArray();
+        if(fresh.Length==1 && !string.IsNullOrEmpty(fresh[0].Id))
+            directiveReceipts[key]=receipt with {Id=fresh[0].Id,ClearTask=clearTask};
+    }
+    private void ReconcileDirectives(Directive[] cards)
+    {
+        if(peer==null) return;
+        foreach(var kind in new[]{Channel.Directive,Channel.Task}) {
+            var key=(peer,kind);
+            if(!directiveReceipts.TryGetValue(key,out var receipt) || receipt.Id==null) continue;
+            var note=DirectiveProblem(cards.FirstOrDefault(c=>c.Id==receipt.Id));
+            if(note.Length>0) {
+                if(receipt.Note!=note) directiveReceipts[key]=receipt with {Note=note};
+                continue;
+            }
+            directiveReceipts.Remove(key);
+            if(kind==Channel.Task) {
+                receipt.ClearTask?.Invoke();
+                if(QuickInput.Text.Length!=0) continue;
+            } else {
+                if(!channelDrafts.TryGetValue(key,out var draft) || draft.Text!=receipt.Input) continue;
+                channelDrafts.Remove(key);
+            }
+            ScheduleWorkDraft();
+            if(channel!=kind)continue;
+            // Do not move keyboard focus while another view or desk is open.
+            channel=Channel.Chat;
+            LoadChannel();
+        }
+    }
     private async Task SendChannel(ChannelReview review)
     {
         bool chat=review.Mode==Channel.Chat;
         try {
             if(!CanSendChannel(review)) throw new InvalidOperationException("执行任务或接收范围已变，未发送。");
             string op=chat?"round.sideSend":"round.directiveSend";
+            Action? clearTask=review.Mode==Channel.Task?KeepQuickDraft():null;
+            if(!chat) directiveReceipts[(review.Peer,review.Mode)]=new(null,review.Input,null,DirectiveProblem(null));
             var state=await Request(new {op,peer,token=review.Data.Token,confirmed=true});
+            if(peer!=review.Peer || state.Peer!=review.Peer || mode!="execute" || channel!=review.Mode)
+                throw new InvalidOperationException("派发后桌面状态已变化，请先核对回执，不要重复发送。");
             if(chat) {
                 if(CurrentChannelDraft.Text==review.Input) CurrentChannelDraft.Batch=review.Data.BatchId;
-            } else if(review.Mode==Channel.Task) QuickSent("steer");
-            else channelDrafts.Remove((review.Peer,Channel.Directive));
+            } else TrackDirective(review,state.Directives??[],clearTask);
             Render(state,false);
-            if(!chat) SwitchChannel(Channel.Chat);
-            else FocusChannel();
+            FocusChannel();
+            FlushWorkDrafts();
         } finally { QuickResetReview(); }
     }
 }

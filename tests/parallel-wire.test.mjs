@@ -7,6 +7,9 @@ import {once} from 'node:events';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as pause} from 'node:timers/promises';
 import {SessionWire,digest} from '../src/core/session-wire.mjs';
+import {Rounds} from '../src/core/rounds.mjs';
+import {handleHook} from '../src/core/task-hook.mjs';
+import {editCommand} from '../src/core/yt.mjs';
 import {codexReceipt} from '../src/core/codex-session.mjs';
 import {pollOnce} from '../src/core/relay/agy-sidecar.mjs';
 import {sign,snapshot,readTurn} from '../src/core/relay/agy-desktop.mjs';
@@ -89,6 +92,118 @@ const denied='tool call denied by pre-tool hook: 严格协作无法确认命令�
 const rejection={type:'GENERIC',source:'MODEL',step_index:3,status:'ERROR',error:denied,
   content:'Created At: 2026-12-19T10:32:00Z\nCompleted At: 2026-12-19T10:32:01Z\nEncountered error in step execution: '+denied};
 const otherResult=row({type:'GENERIC',source:'MODEL',step_index:4,status:'DONE',exit_code:1,content:'工具失败'});
+test('短会 · 反重力回环运行中发起咨询，确认前一轮真正结束后才经同一 Sidecar 原会话回传',async t=>{
+  const f=await fixture(t),{wire,items,descriptor,invoked}=f;
+  const dir=wire.cfg.dataDir;
+  const db=new DatabaseSync(':memory:');
+  wire.access={configureWire(){},hook:()=>({installed:true,guarded:true,revision:'isolated'})};
+  const rounds=new Rounds(db,dir,()=>{},wire);
+  try {
+    const list=rounds.command({op:'round.list'}).items;
+    const [owner,guest]=items.map(x=>list.find(i=>i.id===x.id).key);
+    const {peer}=rounds.command({op:'round.create',title:'隔离测试',seats:[owner,guest]});
+    const cmd=(op,fields)=>rounds.command({op:'round.'+op,peer,...fields});
+    cmd('mode',{mode:'execute'});
+    const preview=cmd('preview',{work:{kind:'task',to:owner,goal:'内部任务',scope:'模拟',acceptance:'结束'},
+      meeting:{seats:[guest],limit:1,wake:true}});
+    cmd('send',{token:preview.token,acceptWork:true,acceptMeeting:true});
+    await until(()=>descriptor().grant?.sessionId===items[0].id);
+    const job=rounds.table.executions[0];
+    const first=descriptor();
+    assert.equal(await f.poll(first,()=>f.finish({job},'','RUNNING')),true);
+    await until(()=>!descriptor().grant);
+    const prefix=job.prompt.split('\n').find(s=>s.startsWith('& ')),token=prefix.split(' ').at(-1);
+    const proof=await handleHook(dir,'agy',{hookEventName:'PreToolUse',conversationId:job.item.id,
+      rootConversationId:job.item.id,lastUserInput:job.prompt,workspacePaths:[job.item.cwd],cwd:job.item.cwd,
+      transcriptPath:path.join(path.dirname(job.item.file),'transcript_full.jsonl'),
+      toolCall:{name:'run_command',args:{CommandLine:prefix+" meet '2' '核对约束'"}}});
+    assert.deepEqual(proof,{});
+    const grant=await editCommand(['--task',token,'meet','2','核对约束'],dir);
+    assert.equal(grant.maximum,2);
+    await until(()=>descriptor().grant?.sessionId===items[1].id);
+    const second=descriptor();
+    assert.notEqual(second.grant.peer,peer);
+    const question=rounds.desks.get(second.grant.peer).table.pending;
+    assert.match(question.prompt,/核对约束/);
+    assert.doesNotMatch(question.prompt,/内部任务|--task/);
+    assert.equal(await f.poll(second,()=>f.finish({job:question},'异席建议')),true);
+    await until(()=>rounds.status().executions[0]?.phase.includes('待查收'));
+    assert.equal(invoked.length,2);
+    assert.equal(descriptor().grant,null);
+    f.finish({job},'原任务结果');
+    await until(()=>descriptor().grant?.sessionId===items[0].id);
+    const last=descriptor(),sent=rounds.desks.get(second.grant.peer).table.pending;
+    assert.equal(last.grant.peer,second.grant.peer);
+    assert.match(sent.prompt,/短会回传[^]*异席建议/);
+    assert.doesNotMatch(sent.prompt,/原任务结果|--task/);
+    assert.equal(await f.poll(last,()=>fs.appendFileSync(sent.item.file,
+      row({...JSON.parse(user(sent.prompt)),step_index:3})+answer(4,'已核对意见'))),true);
+    await until(()=>!rounds.busy);
+    assert.deepEqual(invoked.map(a=>a[0]),[items[0].id,items[1].id,items[0].id]);
+    assert.equal(rounds.table.posts.at(-1).text,'原任务结果');
+    assert.equal(cmd('open',{peer:last.grant.peer}).posts.at(-1).text,'已核对意见');
+    assert.equal(rounds.table.meeting.state,'answered');
+    assert(!wire.blocked(items[0]) && !wire.blocked(items[1]));
+  } finally {rounds.close();db.close();}
+});
+const launchError='Created At: 2026-12-23T01:00:00Z\nCompleted At: 2026-12-23T01:00:01Z\n'+
+  'Command failed to run: exebox: pinning "X:\\restricted\\temp": Access is denied..\n\nNo output from the command.';
+for(const scenario of ['正常收录','手动补收','参数不符','完整记录缺失','回报引用错误','工具输出引用错误','读取工具','正常执行']) {
+  test('反重力命令启动提示 · '+scenario,async t=>{
+    const f=await fixture(t),{wire,items:[item],descriptor}=f;
+    const db=new DatabaseSync(':memory:');
+    const rounds=new Rounds(db,wire.cfg.dataDir,()=>{},wire);
+    try {
+      const seats=rounds.command({op:'round.list'}).items;
+      const [to,other]=f.items.map(s=>seats.find(x=>x.id===s.id).key);
+      const {peer}=rounds.command({op:'round.create',title:'模拟回报',seats:[to,other]});
+      const cmd=(op,fields)=>rounds.command({op:'round.'+op,peer,...fields});
+      cmd('mode',{mode:'execute'});
+      const {token}=cmd('preview',{work:{kind:'task',to,goal:'只读验证',scope:'模拟',acceptance:'核实结果'}});
+      cmd('send',{token,acceptWork:true});
+      await until(()=>descriptor().grant?.sessionId===item.id);
+      const job=rounds.table.executions[0];
+      const text=scenario==='回报引用错误'?launchError:'**原答复**';
+      const content=scenario==='工具输出引用错误'?'Command output:\n'+launchError:
+        ['正常执行','回报引用错误'].includes(scenario)?'Exit 0':launchError;
+      const log=brief=>{
+        const arg=x=>brief?JSON.stringify(x):x;
+        const command=!brief && scenario==='参数不符'?'Get-Location':'Get-Date';
+        const call=scenario==='读取工具'?{name:'read_file',args:{Path:arg('test.txt')}}:
+          {name:'run_command',args:{CommandLine:arg(command),WaitMsBeforeAsync:arg(500),toolSummary:arg('模拟')}};
+        return base+user(job.prompt)+row({step_index:2,type:'PLANNER_RESPONSE',source:'MODEL',status:'DONE',tool_calls:[call]})+
+          row({step_index:3,type:'GENERIC',source:'MODEL',status:'DONE',content})+answer(4,text);
+      };
+      const complete=()=>{
+        if(scenario!=='完整记录缺失')
+          fs.writeFileSync(path.join(path.dirname(item.file),'transcript_full.jsonl'),log(false));
+        fs.writeFileSync(item.file,log(true));
+      };
+      if(scenario==='手动补收') {
+        await f.poll(descriptor(),()=>fs.writeFileSync(item.file,base+user(job.prompt)));
+        await until(()=>!descriptor().grant);
+        cmd('stop',{messageId:job.messageId});
+        await until(()=>!rounds.busy);
+        assert.equal(cmd('work').reports[0].pending,true);
+        complete();
+        cmd('recover',{messageId:job.messageId});
+      } else await f.poll(descriptor(),complete);
+      await until(()=>!rounds.busy);
+      const report=cmd('work').reports[0],post=cmd('status').posts.at(-1);
+      assert.equal(f.invoked.length,1);
+      assert.equal(wire.blocked(item),false);
+      assert.equal(report.pending,false);
+      assert.equal(post.text,text);
+      assert.equal(report.reply,text);
+      assert.equal(post.commandNotice,report.commandNotice);
+      if(['正常收录','手动补收'].includes(scenario)) assert.match(report.commandNotice,/有命令未启动.*反重力.*沙箱/);
+      else if(['参数不符','完整记录缺失'].includes(scenario)) assert.match(report.commandNotice,/未核实/);
+      else assert.equal(report.commandNotice,undefined);
+      assert.doesNotMatch(report.commandNotice??'',/restricted|Get-Date|exebox/);
+    } finally {rounds.close();db.close();}
+  });
+}
+
 test('多桌 · 反重力只等待已知活跃步骤，首尾之间只允许本次核实的回复',async t=>{
   const f=await fixture(t),{wire,items:[item]}=f;
   const pin=wire.pin(item);
@@ -115,6 +230,102 @@ test('多桌 · 反重力只等待已知活跃步骤，首尾之间只允许本�
   assert.throws(()=>wire.seal(a.job,'一致的回复'),/其他输入/);
   fs.writeFileSync(item.file,answer(0,'状态伪造')+user(a.job.prompt)+answer(2,'一致的回复'));
   assert.throws(()=>wire.seal(a.job,'一致的回复'),/历史已变化/);
+});
+
+test('反重力独立压缩后 Sidecar 可领取，断开后复核原压缩边界并仅收录新回执',async t=>{
+  const f=await fixture(t),{wire,items:[item]}=f;
+  const full=path.join(path.dirname(item.file),'transcript_full.jsonl');
+  const history=base+user('/compact ')+row({source:'SYSTEM',type:'CHECKPOINT',status:'DONE',
+    step_index:2,created_at:'2026-12-22T11:20:08Z',content:'仅原窗口可见的压缩内容'});
+  for(const file of [item.file,full]) fs.writeFileSync(file,history);
+  const a=f.start(0);
+  await until(()=>a.phases.includes('等待桌面领取'));
+  assert.equal(await f.poll(),true);
+  a.ctrl.abort();
+  await assert.rejects(a.done,/可能已送达/);
+  const next=row({...JSON.parse(user(a.job.prompt)),step_index:3})+answer(4,'唯一新答复');
+  fs.appendFileSync(item.file,next);
+  const signal=new AbortController().signal;
+  await assert.rejects(wire.recover(a.job,signal,assert.fail),/完整记录未覆盖本轮/);
+  assert(wire.blocked(item));
+  fs.appendFileSync(full,next);
+  const received=[];
+  await wire.recover(a.job,signal,x=>received.push(x));
+  assert.deepEqual(received,['唯一新答复']);
+  assert.deepEqual(f.invoked,[[item.id,a.job.prompt]]);
+  assert.deepEqual(wire.seal(a.job,'唯一新答复'),wire.pin(item));
+  assert(!wire.blocked(item));
+});
+
+test('自动压缩 · 先写检查点时保持等待，正常收录或中断后核对均不重投',async t=>{
+  const f=await fixture(t),{wire}=f;
+  for(const seat of [0,1]) {
+    const {job,ctrl,phases,done}=f.start(seat),{item}=job;
+    const full=path.join(path.dirname(item.file),'transcript_full.jsonl');
+    const content=base+user(job.prompt)+row({source:'SYSTEM',type:'CHECKPOINT',status:'DONE',
+      step_index:2,created_at:'2026-12-22T12:00:00Z',content:'不得回传的内部摘要'});
+    await until(()=>phases.includes('等待桌面领取'));
+    assert.equal(await f.poll(f.descriptor(),()=>{
+      for(const file of [full,item.file]) fs.writeFileSync(file,content);
+    }),true);
+    await until(()=>phases.some(p=>p.includes('压缩')));
+    assert(wire.blocked(item));
+    assert.equal(wire.probe(item).busy,true);
+    assert.equal(f.delivered.length,seat);
+    const signal=new AbortController().signal;
+    if(seat) {
+      ctrl.abort();
+      await assert.rejects(done,/可能已送达/);
+      await assert.rejects(wire.recover(job,signal,assert.fail),/仍待核对/);
+    }
+    const text='压缩后的答复'+seat;
+    for(const file of [full,item.file]) fs.appendFileSync(file,answer(3,text));
+    if(seat) await wire.recover(job,signal,x=>f.delivered.push([item.title,x]));
+    else await done;
+    assert.deepEqual(f.delivered.at(-1),[item.title,text]);
+    assert.deepEqual(wire.seal(job,text),wire.pin(item));
+    assert.equal(f.invoked.length,seat+1);
+    assert(!wire.blocked(item));
+  }
+});
+
+for(const width of [1,4]) test('文件读取后压缩 · 每批 '+width+' 份，恢复时跳过工具结果和压缩摘要且不重投',async t=>{
+  const f=await fixture(t),{wire}=f;
+  const {job,ctrl,phases,done}=f.start(0),{item}=job;
+  const full=path.join(path.dirname(item.file),'transcript_full.jsonl');
+  const read=(step_index,brief)=>{
+    const calls=Array.from({length:width},(_,i)=>{
+      const file=path.join(item.cwd,'sample-'+step_index+'-'+i+'.txt');
+      return {name:'read_file',args:{Path:brief?JSON.stringify(file):file}};
+    });
+    return row({source:'MODEL',type:'PLANNER_RESPONSE',step_index,status:'DONE',tool_calls:calls})+
+      calls.map((_,i)=>row({source:'MODEL',type:'GENERIC',step_index:step_index+1+i,status:'DONE',
+        content:'Created At: 2026-12-22T12:00:00Z\nCompleted At: 2026-12-22T12:00:01Z\nShowing lines 1-1 of 1\n1: 只读样本'+i})).join('');
+  };
+  const checkpoint=step_index=>row({source:'SYSTEM',type:'CHECKPOINT',status:'DONE',step_index,
+    created_at:'2026-12-22T12:00:02Z',content:'内部摘要'+step_index});
+  const first=3+width, second=first+2+width;
+  await until(()=>phases.includes('等待桌面领取'));
+  assert.equal(await f.poll(f.descriptor(),()=>{
+    for(const file of [full,item.file])
+      fs.writeFileSync(file,base+user(job.prompt)+read(2,file===item.file)+checkpoint(first));
+  }),true);
+  await until(()=>phases.some(p=>p.includes('压缩')));
+  assert(wire.blocked(item));
+  assert.equal(wire.probe(item).busy,true);
+  ctrl.abort();
+  await assert.rejects(done,/可能已送达/);
+  const recover=()=>wire.recover(job,new AbortController().signal,x=>f.delivered.push(x));
+  for(const file of [full,item.file]) fs.appendFileSync(file,read(first+1,file===item.file)+(width>1?checkpoint(second):''));
+  await assert.rejects(recover(),/仍待核对/);
+  assert(wire.blocked(item));
+  assert.deepEqual(f.delivered,[]);
+  for(const file of [full,item.file]) fs.appendFileSync(file,answer(width>1?second+1:second,'读完'));
+  await recover();
+  assert.deepEqual(f.delivered,['读完']);
+  assert.deepEqual(wire.seal(job,'读完'),wire.pin(item));
+  assert.deepEqual(f.invoked,[[item.id,job.prompt]]);
+  assert(!wire.blocked(item));
 });
 
 test('多桌 · 原窗口在反重力发布授权后插话，拒绝在新水位领取',async t=>{

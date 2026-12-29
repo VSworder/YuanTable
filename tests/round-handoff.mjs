@@ -116,7 +116,7 @@ try {
     [dev,'请设计席交付 24 像素的 SVG。'],[art,'建议保留托盘线。'],
     [dev,'【共识】24 像素，保留托盘线。\n【待办】请设计席提供 SVG。']);
   assert.deepEqual(calls.slice(2).map(j=>j.kind),['proposal','response','closing']);
-  assert.match(calls[2].prompt,/切至议题讨论/);
+  assert.match(calls[2].prompt,/转入议题讨论/);
   assert.match(calls[2].prompt,/引用 #2、#4/);
   assert.deepEqual(cmd('work').decisions,[]);
   const decision={sources:[6,7],text:'采用 24 像素箭头加托盘线。'};

@@ -4,6 +4,25 @@
     xmlns:local="clr-namespace:YuanTable"
     Foreground="{StaticResource Ink}" Background="#14191E">
   <UserControl.Resources>
+    <local:SkippedParticipantConverter x:Key="SkippedParticipant"/>
+    <DataTemplate x:Key="PlanOutcome">
+      <Border Background="#1B2D30" BorderBrush="#57BEB0" BorderThickness="3,0,0,0" Padding="12,9" Margin="0,7,0,8">
+        <StackPanel>
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Visibility="{Binding CanReview}" Click="ReviewOutcomeClicked"
+                    Content="{Binding OpenLabel}" Height="26" Padding="8,0" Margin="5,0,0,0"/>
+            <TextBlock Text="{Binding Heading}" FontWeight="SemiBold" Foreground="{StaticResource Mint}" TextWrapping="Wrap"/>
+          </DockPanel>
+          <TextBlock Text="{Binding Caption}" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="12"/>
+          <TextBlock Text="{Binding Goal}" Margin="0,5" TextTrimming="CharacterEllipsis" ToolTip="{Binding Goal}"/>
+          <Expander Header="查看成果与交接记录" Foreground="{StaticResource Ink}">
+            <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <local:MessageBody Text="{Binding Detail,Mode=OneWay}" PlainText="True" Margin="0,6" TextElement.FontSize="13"/>
+            </ScrollViewer>
+          </Expander>
+        </StackPanel>
+      </Border>
+    </DataTemplate>
     <DataTemplate x:Key="DirectiveCard">
       <Border Background="#302920" BorderBrush="#E7B56D" BorderThickness="3,0,0,0" Padding="12,9" Margin="0,10,0,0">
         <StackPanel>
@@ -260,12 +279,14 @@
       </Setter>
     </Style>
   </UserControl.Resources>
+  <DockPanel SizeChanged="ShellResized">
+  <local:NavRailControl x:Name="Rail" DockPanel.Dock="Left"/>
   <Grid>
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <StackPanel x:Name="Toolbar">
       <Border Background="#1B2127" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,0,1" Padding="14,0,162,0">
         <Grid Height="56">
-          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/><ColumnDefinition MinWidth="260"/></Grid.ColumnDefinitions>
           <DockPanel>
             <Button x:Name="Back" Content="‹  消息" Style="{StaticResource Utility}" WindowChrome.IsHitTestVisibleInChrome="True"/>
             <Rectangle Width="1" Height="18" Fill="#46525A" Margin="10,0,17,0"/>
@@ -277,9 +298,11 @@
             <Button x:Name="ExecuteMode" Content="执行" Tag="execute" Click="ModeClicked"/>
           </StackPanel>
           <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
-            <Button x:Name="Minutes" Content="会议纪要" Style="{StaticResource Utility}" Click="MinutesClicked"/>
-            <Button x:Name="Board" Content="决定板" Tag="board" Style="{StaticResource Utility}" Click="WorkClicked"/>
-            <Button x:Name="More" Content="更多  ﹀" Click="MoreClicked" Style="{StaticResource Utility}" Margin="4,0,0,0"
+            <Button x:Name="ShelfInbox" Content="工作台" Padding="7,0" Height="26" FontSize="12" Margin="0,0,6,0"
+                    Style="{StaticResource Utility}" AutomationProperties.Name="工作台待办" ToolTip="查看各桌待办"/>
+            <Button x:Name="Minutes" Content="会议纪要" Padding="6,0" Style="{StaticResource Utility}" Click="MinutesClicked"/>
+            <Button x:Name="Board" Content="决定板" Padding="6,0" Tag="board" Style="{StaticResource Utility}" Click="WorkClicked"/>
+            <Button x:Name="More" Content="更多  ﹀" Padding="6,0" Click="MoreClicked" Style="{StaticResource Utility}" Margin="2,0,0,0"
                     ToolTip="重命名、复制、调度观察、会外求助和本机接入"/>
           </StackPanel>
         </Grid>
@@ -319,29 +342,49 @@
                     AutomationProperties.Name="调整设置栏宽度" ToolTip="拖动调整设置栏宽度，双击恢复默认"/>
       <Border x:Name="Shelf" Grid.RowSpan="3" Visibility="Collapsed" Background="#191F25" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,1,0">
         <DockPanel>
-          <DockPanel DockPanel.Dock="Top" Margin="14,12,10,8">
-            <Button DockPanel.Dock="Right" x:Name="ShelfNew" Content="＋ 新建" Click="NewClicked" Style="{StaticResource Utility}"/>
-            <TextBlock Text="消息" FontWeight="SemiBold" FontSize="17"/>
+          <DockPanel DockPanel.Dock="Top" Margin="9,10,8,10">
+            <Button DockPanel.Dock="Right" x:Name="ShelfNew" Content="＋" ToolTip="新建圆桌" AutomationProperties.Name="新建圆桌"
+                    Click="NewClicked" Width="31" Height="31" Margin="6,0,0,0" FontSize="17" Padding="0"/>
+            <Grid>
+              <TextBox x:Name="DeskFilter" Height="31" Padding="8,0,22,0" TextChanged="DeskFilterChanged" AutomationProperties.Name="搜索圆桌"/>
+              <TextBlock x:Name="DeskFilterHint" Text="搜索圆桌" FontSize="12" Margin="9,0" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
+              <Button x:Name="ClearDeskFilter" Content="×" Click="ClearDeskFilterClicked" Style="{StaticResource Utility}"
+                      Visibility="Collapsed" HorizontalAlignment="Right" Padding="0" Width="22" Height="26"
+                      Margin="0,0,2,0" ToolTip="清空搜索" AutomationProperties.Name="清空圆桌搜索"/>
+            </Grid>
           </DockPanel>
-          <Grid DockPanel.Dock="Top" Margin="13,0,13,12">
-            <TextBox x:Name="DeskFilter" TextChanged="DeskFilterChanged" AutomationProperties.Name="搜索圆桌"/>
-            <TextBlock x:Name="DeskFilterHint" Text="搜索圆桌" Margin="10,0" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
-          </Grid>
-          <UniformGrid DockPanel.Dock="Bottom" Columns="2" Margin="8,10">
-            <Button x:Name="ShelfInbox" Content="工作台" Padding="2,0" Style="{StaticResource Utility}"/>
-            <Button x:Name="ShelfContacts" Content="通讯录" Click="MembersClicked" Padding="2,0" Style="{StaticResource Utility}"/>
-          </UniformGrid>
           <ListBox x:Name="DeskList" SelectionChanged="DeskSelected" AutomationProperties.Name="圆桌消息">
             <ListBox.ItemTemplate>
               <DataTemplate>
-                <StackPanel>
-                  <DockPanel>
-                    <TextBlock DockPanel.Dock="Right" Text="{Binding Badge}" Foreground="{StaticResource Mint}" FontSize="11" Margin="5,0,0,0"/>
-                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}"/>
-                  </DockPanel>
-                  <TextBlock Text="{Binding Summary}" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{StaticResource Muted}" Margin="0,5,0,3"/>
-                  <TextBlock Text="{Binding Detail}" Foreground="{Binding Color}" FontSize="12" TextTrimming="CharacterEllipsis"/>
-                </StackPanel>
+                <DockPanel ToolTip="{Binding RowHint}">
+                  <Grid Width="32" Height="32" VerticalAlignment="Top" Margin="0,1,9,0">
+                    <Grid.Style>
+                      <Style TargetType="Grid">
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding Tag,RelativeSource={RelativeSource AncestorType=ListBox}}" Value="compact">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Grid.Style>
+                    <Border Background="#22383B" BorderBrush="#36575A" BorderThickness="1">
+                      <TextBlock Text="{Binding Initial}" TextAlignment="Center" Foreground="{StaticResource Mint}" FontWeight="SemiBold"/>
+                    </Border>
+                    <Rectangle Width="8" Height="8" Fill="#FFBA85" Stroke="#191F25" Margin="0,-2,-2,0"
+                               HorizontalAlignment="Right" VerticalAlignment="Top" Visibility="{Binding Warning}"/>
+                  </Grid>
+                  <StackPanel>
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Right" Text="{Binding ClockOrBadge}" Foreground="{Binding BadgeColor}" FontSize="11" Margin="5,0,0,0"/>
+                      <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    </DockPanel>
+                    <DockPanel Margin="0,4,0,3">
+                      <TextBlock Text="草稿 " FontSize="12" Foreground="#EEBB7E" Visibility="{Binding DraftMark}"/>
+                      <TextBlock Text="{Binding Summary}" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{StaticResource Muted}"/>
+                    </DockPanel>
+                    <TextBlock Text="{Binding Detail}" Foreground="{Binding Color}" FontSize="12" TextTrimming="CharacterEllipsis"/>
+                  </StackPanel>
+                </DockPanel>
               </DataTemplate>
             </ListBox.ItemTemplate>
           </ListBox>
@@ -366,7 +409,19 @@
           </Grid>
       </Border>
       <Border x:Name="SeatsFrame" Grid.RowSpan="3" Panel.ZIndex="2" Background="#191F25" BorderBrush="{StaticResource Stroke}" BorderThickness="1,0,0,0">
-        <Grid x:Name="Chooser" Margin="17,14,14,14">
+        <DockPanel>
+        <Border x:Name="PaneTabs" DockPanel.Dock="Top" Padding="12,8" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,0,1" Visibility="Collapsed">
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Content="收起" Click="SettingsClicked" Style="{StaticResource Utility}"/>
+            <StackPanel Orientation="Horizontal">
+              <Button x:Name="BulletinTab" Content="公告与成员" Click="PaneClicked" Height="29" Padding="9,0"/>
+              <Button x:Name="OptionsTab" Content="本桌设置" Click="PaneClicked" Height="29" Padding="9,0"/>
+            </StackPanel>
+          </DockPanel>
+        </Border>
+        <Grid>
+        <ContentControl x:Name="BulletinHost" Visibility="Collapsed" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+        <Grid x:Name="Chooser" Margin="15,10,13,12">
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/><RowDefinition x:Name="MemberHeight"/>
             <RowDefinition x:Name="TaskHeight" Height="0"/><RowDefinition Height="Auto"/>
@@ -387,13 +442,14 @@
                      Foreground="#FFD395" Text="已暂停新增派发。请逐项核对在途操作。"/>
           <DockPanel>
             <Button x:Name="ClearSeats" DockPanel.Dock="Right" Content="清空" Style="{StaticResource Utility}" Click="ClearClicked"/>
-            <Button x:Name="MembersButton" DockPanel.Dock="Right" Content="通讯录" Style="{StaticResource Utility}" Click="MembersClicked"/>
+            <Button x:Name="MembersButton" DockPanel.Dock="Right" Content="邀请成员" Style="{StaticResource Utility}" Click="MembersClicked"/>
+            <Button x:Name="RetirePlan" Visibility="Collapsed" DockPanel.Dock="Right" Content="结束计划" Style="{StaticResource Utility}" Click="EndMissingPlan"/>
             <Button x:Name="ArrangeSeats" DockPanel.Dock="Right" Content="调序" Style="{StaticResource Utility}" Click="ArrangeClicked"/>
-            <Button x:Name="ResetOrder" DockPanel.Dock="Right" Content="全桌发言" Style="{StaticResource Utility}" Click="ResetClicked"/>
+            <Button x:Name="ResetOrder" DockPanel.Dock="Right" Content="全桌发言" Style="{StaticResource Utility}" Click="ResetClicked" Padding="5,0"/>
             <TextBlock x:Name="OrderTitle" Foreground="{StaticResource Mint}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
           </DockPanel>
           </StackPanel>
-          <TextBlock Grid.Row="1" x:Name="SeatHint" Text="在左侧选择会话，先选的先发言" Foreground="{StaticResource Muted}"
+          <TextBlock Grid.Row="1" x:Name="SeatHint" Text="在左侧选择会话，圆桌自动安排发言" Foreground="{StaticResource Muted}"
                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
           <ScrollViewer Grid.Row="1" x:Name="OrderScroll" VerticalScrollBarVisibility="Auto">
             <ItemsControl x:Name="Order">
@@ -404,12 +460,14 @@
                       <DockPanel>
                         <TextBlock Width="29" Text="{Binding Number}" Foreground="{StaticResource Mint}" FontFamily="Consolas" FontSize="14"/>
                         <Button DockPanel.Dock="Right" Tag="{Binding Key}" Click="SeatMemberClicked" Content="名片" Style="{StaticResource Utility}" Height="26"/>
+                        <Button DockPanel.Dock="Right" Tag="{Binding Key}" Click="ConsultSettingsClicked" Content="短会"
+                                Visibility="{Binding Actions}" Style="{StaticResource Utility}" Height="26" ToolTip="设置这位成员在本桌执行任务时可以请教谁"/>
                         <Button DockPanel.Dock="Right" Tag="{Binding Key}" Click="RemoveClicked" Visibility="{Binding Remove}" Content="×" Width="26" Height="26" Padding="0" Margin="4,0,0,0" ToolTip="移出本次选择"/>
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Visibility="{Binding Move}">
                           <Button Tag="{Binding Key}" Click="UpClicked" Content="↑" IsEnabled="{Binding CanUp}" Width="26" Height="26" Padding="0" Margin="4,0,0,0" ToolTip="上移"/>
                           <Button Tag="{Binding Key}" Click="DownClicked" Content="↓" IsEnabled="{Binding CanDown}" Width="26" Height="26" Padding="0" Margin="4,0,0,0" ToolTip="下移"/>
                         </StackPanel>
-                        <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" FontSize="14"/>
+                        <TextBlock x:Name="SeatLabel" Text="{Binding Label}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" FontSize="14"/>
                       </DockPanel>
                       <TextBlock Text="{Binding Cwd}" Visibility="{Binding Move}" TextTrimming="CharacterEllipsis"
                                  Margin="29,4,0,0" Foreground="{StaticResource Muted}" FontSize="12"/>
@@ -429,8 +487,9 @@
                           </Button.Style>
                         </Button>
                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Visibility="{Binding Tag, RelativeSource={RelativeSource AncestorType=ItemsControl}}">
-                          <Button Content="点名" Tag="{Binding Key}" Click="CallSeatClicked" Padding="7,0" Height="24" FontSize="12" Margin="5,0,0,0" ToolTip="切换到动态顺序，只安排这一席。需要收尾时勾选末席收尾。"/>
-                          <Button Content="跳过" Tag="{Binding Key}" Click="SkipSeatClicked" Padding="7,0" Height="24" FontSize="12" Margin="5,0,0,0"/>
+                          <Button Content="点名" Tag="{Binding Key}" Click="CallSeatClicked" Padding="7,0" Height="24" FontSize="12" Margin="5,0,0,0" ToolTip="切换到逐席暂停，只安排这一席。需要收尾时勾选末席收尾。"/>
+                          <Button x:Name="Participation" Content="跳过" Tag="{Binding Key}" Click="ParticipationClicked" Padding="7,0" Height="24" FontSize="12" Margin="5,0,0,0"
+                                  ToolTip="从这次发言名单移除，保留桌内席位"/>
                         </StackPanel>
                         </StackPanel>
                         <TextBlock Text="{Binding Identity}" TextTrimming="CharacterEllipsis" Foreground="{Binding Color}" FontSize="12"/>
@@ -438,6 +497,21 @@
                       <TextBlock Text="{Binding Problem}" Visibility="{Binding Missing}" Margin="29,4,0,0" Foreground="#EDBB82" TextWrapping="Wrap"/>
                     </StackPanel>
                   </Border>
+                  <DataTemplate.Triggers>
+                    <DataTrigger Value="True">
+                      <DataTrigger.Binding>
+                        <MultiBinding Converter="{StaticResource SkippedParticipant}">
+                          <Binding Path="Key"/>
+                          <Binding Path="AutoParticipants" RelativeSource="{RelativeSource AncestorType=local:RoundView}"/>
+                        </MultiBinding>
+                      </DataTrigger.Binding>
+                      <Setter TargetName="SeatLabel" Property="Foreground" Value="{StaticResource Muted}"/>
+                      <Setter TargetName="Participation" Property="Content" Value="加入"/>
+                      <Setter TargetName="Participation" Property="CommandParameter" Value="{Binding Key}"/>
+                      <Setter TargetName="Participation" Property="Foreground" Value="{StaticResource Mint}"/>
+                      <Setter TargetName="Participation" Property="ToolTip" Value="已跳过，点此仅将这位成员加入发言名单"/>
+                    </DataTrigger>
+                  </DataTemplate.Triggers>
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
@@ -451,6 +525,8 @@
                       <DockPanel ToolTip="{Binding Detail}">
                         <Button DockPanel.Dock="Right" Content="@ 选席" Tag="{Binding Key}" Click="QuickSeatClicked"
                                 Padding="7,0" Height="25" Margin="7,0,0,0" ToolTip="选中运行中的席位可预览新指令"/>
+                        <Button DockPanel.Dock="Right" Tag="{Binding Key}" Click="ConsultSettingsClicked" Content="短会"
+                                Padding="6,0" Height="25" Margin="5,0,0,0" ToolTip="设置这位成员在本桌执行任务时可以请教谁"/>
                         <TextBlock Text="{Binding State}" Foreground="{Binding Color}" DockPanel.Dock="Right" FontSize="12" Margin="5,0,0,0"/>
                         <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
                       </DockPanel>
@@ -475,10 +551,14 @@
           </ScrollViewer>
           <Grid x:Name="TaskBoard" Grid.Row="2" Visibility="Collapsed" ClipToBounds="True">
             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition x:Name="TaskListHeight"/><RowDefinition x:Name="TaskDetailHeight" Height="0"/></Grid.RowDefinitions>
+            <StackPanel>
+              <ContentControl x:Name="BoardOutcome" Visibility="Collapsed" ContentTemplate="{StaticResource PlanOutcome}"
+                              HorizontalContentAlignment="Stretch"/>
             <DockPanel Margin="0,4,0,5">
               <Button x:Name="ClearBoardSelection" Content="取消选择" Click="ClearBoardClicked" Style="{StaticResource Utility}" Height="24" DockPanel.Dock="Right"/>
               <TextBlock x:Name="TaskSummary" Foreground="{StaticResource Mint}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
             </DockPanel>
+            </StackPanel>
             <TextBlock x:Name="NoTasks" Grid.Row="1" Text="尚无任务，可先聊天或派任务。" TextWrapping="Wrap" VerticalAlignment="Top"
                        Foreground="{StaticResource Muted}" Margin="0,8" FontSize="13"/>
             <ListBox x:Name="TaskList" Grid.Row="1" SelectionChanged="BoardSelectionChanged" AutomationProperties.Name="本桌任务"
@@ -521,26 +601,35 @@
               </StackPanel>
             </ScrollViewer>
           </Grid>
-          <Border Grid.Row="3" x:Name="Agenda" BorderBrush="{StaticResource Stroke}" BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,10,0,0">
+          <Border Grid.Row="3" x:Name="Agenda" BorderBrush="{StaticResource Stroke}" BorderThickness="0,1,0,0" Padding="0,7,0,0" Margin="0,8,0,0">
             <StackPanel>
-              <DockPanel Margin="0,0,0,9">
-                <Button x:Name="AgendaToggle" Click="AgendaClicked" Content="发言设置" Style="{StaticResource Utility}" DockPanel.Dock="Right"
-                        Padding="4,0" FontSize="13" ToolTip="调整席号、收尾、调用上限和整轮时限"/>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <RadioButton x:Name="FixedOrder" Content="固定顺序" Style="{StaticResource OrderSwitch}" IsChecked="True" Checked="ModeChanged" GroupName="TurnMode" ToolTip="一次确认整段顺序，中途可在当前席答完后插话。"/>
-                  <RadioButton x:Name="PauseEach" Content="动态顺序" Style="{StaticResource OrderSwitch}" Checked="ModeChanged" GroupName="TurnMode" ToolTip="一次只发给一席，答完再选下一位并确认。"/>
-                  <RadioButton x:Name="AutoOrder" Content="自动接话" Style="{StaticResource OrderSwitch}" Checked="ModeChanged" GroupName="TurnMode" ToolTip="一次确认参与名单和次数上限。首位先发，圆桌依次选择接话者，可提前停止。"/>
-                </StackPanel>
+              <DockPanel>
+                <Button x:Name="AgendaToggle" Click="AgendaClicked" Content="高级设置" Style="{StaticResource Utility}" DockPanel.Dock="Right"
+                        Padding="5,0" FontSize="13" ToolTip="切换接话方式，调整历史补收、次数与时限"/>
+                <TextBlock x:Name="AgendaModeText" Foreground="{StaticResource Mint}" FontSize="14" FontWeight="SemiBold"/>
+                <TextBlock x:Name="ParticipationText" Foreground="{StaticResource Muted}" Margin="9,0,0,0" FontSize="13" TextTrimming="CharacterEllipsis"/>
               </DockPanel>
-              <StackPanel x:Name="AgendaDetails" Visibility="Collapsed">
-                <DockPanel>
-                  <TextBlock x:Name="SequenceLabel" Text="依次发言" Margin="0,0,10,0"/>
-                  <TextBox x:Name="Sequence" Height="31" TextChanged="SequenceChanged" AutomationProperties.Name="发言席号，空格分隔" ToolTip="填席号，用空格分开。例 1 3 1 表示跳过第二席，让第一席再回应。"/>
-                </DockPanel>
-                <TextBlock x:Name="SequenceHint" Text="用空格分隔席号，如 1 3 1" Foreground="{StaticResource Muted}" FontSize="12" Margin="62,5,0,9"/>
+              <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="260">
+              <StackPanel x:Name="AgendaDetails" Visibility="Collapsed" Margin="0,6,0,2">
+                <UniformGrid Columns="3" Margin="0,0,0,9">
+                  <!-- Group within this panel so restoring a second desk cannot deselect this one. -->
+                  <RadioButton x:Name="AutoOrder" Content="自动接话" Style="{StaticResource OrderSwitch}" Checked="ModeChanged" ToolTip="圆桌挑选开场与接话成员，可随时插话或停止。名单可在上方逐席调整。"/>
+                  <RadioButton x:Name="FixedOrder" Content="固定顺序" Style="{StaticResource OrderSwitch}" IsChecked="True" Checked="ModeChanged" ToolTip="一次确认整段顺序，中途可在当前席答完后插话。"/>
+                  <RadioButton x:Name="PauseEach" Content="逐席暂停" Style="{StaticResource OrderSwitch}" Checked="ModeChanged" ToolTip="一次只发给一席，答完再选下一位并确认。"/>
+                </UniformGrid>
+                <StackPanel x:Name="ManualSequence">
+                  <DockPanel>
+                    <TextBlock x:Name="SequenceLabel" Text="依次发言" Margin="0,0,10,0"/>
+                    <TextBox x:Name="Sequence" Height="31" TextChanged="SequenceChanged" AutomationProperties.Name="发言席号，空格分隔" ToolTip="填席号，用空格分开。例 1 3 1 表示跳过第二席，让第一席再回应。"/>
+                  </DockPanel>
+                  <TextBlock x:Name="SequenceHint" Text="用空格分隔席号，如 1 3 1" Foreground="{StaticResource Muted}" FontSize="12" Margin="62,5,0,9"/>
+                </StackPanel>
                 <DockPanel Margin="0,0,0,11">
+                  <Button x:Name="ResetLimits" Content="恢复默认" DockPanel.Dock="Right" Click="ResetLimitsClicked"
+                          Style="{StaticResource Utility}" Height="24" Padding="5,0" FontSize="12"
+                          ToolTip="只恢复次数和时限，保留参与名单与历史补收范围"/>
                   <CheckBox x:Name="Closing" Content="末席收尾" ToolTip="由发言顺序的最后一席收尾。只选一人时，由此人直接收尾。"/>
-                  <TextBlock x:Name="ModeNote" HorizontalAlignment="Right" Text="按设定顺序转发" Foreground="{StaticResource Muted}" FontSize="12"/>
+                  <TextBlock x:Name="ModeNote" TextTrimming="CharacterEllipsis" Text="按设定顺序转发" Foreground="{StaticResource Muted}" FontSize="12"/>
                 </DockPanel>
                 <DockPanel Margin="0,0,0,11" LastChildFill="False">
                   <TextBlock Text="总上限" Margin="0,0,10,0"/>
@@ -553,55 +642,91 @@
                   <ComboBox x:Name="RoundLimit" Height="31" AutomationProperties.Name="整轮时限" ToolTipService.ShowOnDisabled="True"
                             ToolTip="从首次确认发送起计时，包括等你选择下一席的时间。续本轮沿用原时限。每次发言最多等待十分钟。"/>
                 </DockPanel>
+                <DockPanel>
+                  <TextBlock Text="历史补收" Margin="0,0,10,0"/>
+                  <ComboBox x:Name="History" Height="31" AutomationProperties.Name="历史补收范围" ToolTip="精简保留本轮和引用，旧记录优先选决定、收尾与近期原话。未附带的仍是未读。"/>
+                </DockPanel>
               </StackPanel>
-              <DockPanel>
-                <TextBlock Text="历史补收" Margin="0,0,10,0"/>
-                <ComboBox x:Name="History" Height="31" AutomationProperties.Name="历史补收范围" ToolTip="精简保留本轮和引用，旧记录优先选决定、收尾与近期原话。未附带的仍是未读。"/>
-              </DockPanel>
-              <DockPanel x:Name="BudgetRow" Margin="0,10,0,0">
+              </ScrollViewer>
+              <DockPanel x:Name="BudgetRow" Margin="0,6,0,0">
                 <CheckBox x:Name="Continue" Content="续本轮" DockPanel.Dock="Right" Click="ContinueClicked" Margin="9,0,0,0"/>
                 <TextBlock x:Name="BudgetInfo" Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap"/>
               </DockPanel>
             </StackPanel>
           </Border>
-          <Border x:Name="ExecutionTools" Grid.Row="3" BorderBrush="{StaticResource Stroke}" BorderThickness="0,1,0,0"
-                  Padding="0,11,0,0" Margin="0,8,0,0">
-            <StackPanel>
-              <DockPanel>
-                <TextBlock Text="派任务" Width="57" Foreground="{StaticResource Muted}"/>
+          <Expander x:Name="ExecutionTools" Grid.Row="3" Foreground="{StaticResource Muted}"
+                    Header="更多工具 · 记录、编辑权与 Git" Margin="0,8,0,0">
+            <Expander.Template>
+              <ControlTemplate TargetType="Expander">
+                <StackPanel>
+                  <ToggleButton IsChecked="{Binding IsExpanded,RelativeSource={RelativeSource TemplatedParent},Mode=TwoWay}"
+                                Foreground="{StaticResource Muted}" Cursor="Hand" Content="{TemplateBinding Header}">
+                    <ToggleButton.Template>
+                      <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="line" Padding="6,7" Background="Transparent" BorderThickness="0,1,0,0" BorderBrush="{StaticResource Stroke}">
+                          <DockPanel>
+                            <TextBlock x:Name="sign" Text="＋" Foreground="{StaticResource Mint}" DockPanel.Dock="Right"/>
+                            <ContentPresenter TextElement.FontSize="13"/>
+                          </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="line" Property="Background" Value="#253237"/></Trigger>
+                          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="line" Property="BorderBrush" Value="{StaticResource Mint}"/></Trigger>
+                          <Trigger Property="IsChecked" Value="True"><Setter TargetName="sign" Property="Text" Value="－"/></Trigger>
+                        </ControlTemplate.Triggers>
+                      </ControlTemplate>
+                    </ToggleButton.Template>
+                  </ToggleButton>
+                  <ContentPresenter x:Name="entries" Visibility="Collapsed"/>
+                </StackPanel>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsExpanded" Value="True"><Setter TargetName="entries" Property="Visibility" Value="Visible"/></Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </Expander.Template>
+            <UniformGrid Columns="2">
                 <Button x:Name="Tasks" Content="任务与回报" Tag="task" Click="WorkClicked" Style="{StaticResource PanelLink}"
                         ToolTip="新建任务，或查看各席的执行记录"/>
-              </DockPanel>
-              <DockPanel>
-                <TextBlock Text="看进度" Width="57" Foreground="{StaticResource Muted}"/>
-                <UniformGrid Rows="1">
                   <Button x:Name="WorkProgress" Content="工作公示" Tag="progress" Click="WorkClicked" Style="{StaticResource PanelLink}"
                           ToolTip="查看各席的当前任务、依赖和交付"/>
                   <Button x:Name="EditHistory" Content="编辑权" Tag="edits" Click="WorkClicked" Style="{StaticResource PanelLink}"
                           ToolTip="查看文件占用、待核对记录与已核实的提交"/>
-                </UniformGrid>
-              </DockPanel>
-              <DockPanel>
-                <TextBlock Text="验收" Width="57" Foreground="{StaticResource Muted}"/>
-                <UniformGrid Rows="1">
-                  <Button x:Name="Requests" Content="协作请求" Tag="requests" Click="WorkClicked" Style="{StaticResource PanelLink}"
-                          ToolTip="按编号派发、交付、返修和验收"/>
                   <Button x:Name="Batches" Content="Git 批次" Click="BatchesClicked" Style="{StaticResource PanelLink}" ToolTipService.ShowOnDisabled="True"
                           ToolTip="请在没有运行任务和待核对回执时开工或收工。合并由你审查。"/>
-                </UniformGrid>
-              </DockPanel>
-            </StackPanel>
-          </Border>
+            </UniformGrid>
+          </Expander>
         </Grid>
+        </Grid>
+        </DockPanel>
       </Border>
       <Border x:Name="ConversationHeader" Grid.Column="1" BorderBrush="{StaticResource Stroke}" BorderThickness="0,0,0,1" Padding="19,9">
         <StackPanel>
           <TextBlock x:Name="Title" FontWeight="SemiBold" FontSize="16" TextTrimming="CharacterEllipsis" Margin="0,0,0,6"/>
+          <Border x:Name="StepStrip" Visibility="Collapsed" Margin="0,0,0,6" Padding="0,0,0,6" BorderThickness="0,0,0,1" BorderBrush="{StaticResource Stroke}">
+            <DockPanel>
+              <Button x:Name="StepAction" Click="StageActionClicked" DockPanel.Dock="Right"
+                      Style="{DynamicResource RoundPrimaryButton}" Height="28" Padding="10,0" Margin="8,0,0,0"/>
+              <StackPanel>
+                <StackPanel Orientation="Horizontal" TextElement.FontSize="13" TextElement.Foreground="{StaticResource Muted}">
+                  <TextBlock x:Name="StepPlan" Text="定分工"/>
+                  <TextBlock Text="  ›  "/><TextBlock x:Name="StepRun" Text="执行"/>
+                  <TextBlock Text="  ›  "/><TextBlock x:Name="StepReview" Text="验收"/>
+                  <TextBlock Text="  ›  "/><TextBlock x:Name="StepFinish" Text="结案"/>
+                </StackPanel>
+                <TextBlock x:Name="StepCaption" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{StaticResource Muted}"
+                           ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+              </StackPanel>
+            </DockPanel>
+          </Border>
+          <Border x:Name="AttentionStrip" Visibility="Collapsed" Background="#392E22" BorderBrush="#E6AE68" BorderThickness="2,0,0,0" Padding="9,6" Margin="0,0,0,6">
+            <TextBlock x:Name="AttentionText" Foreground="#FFD395" TextWrapping="Wrap" FontSize="13"/>
+          </Border>
           <DockPanel>
             <StackPanel Orientation="Horizontal" x:Name="DeskControls" DockPanel.Dock="Right" Visibility="Collapsed">
               <Button x:Name="CompactDispatch" Foreground="#FFD395" Visibility="Collapsed" Click="DispatchClicked"
                       Content="{Binding Content,ElementName=DispatchToggle}" ToolTip="{Binding ToolTip,ElementName=DispatchToggle}" Style="{StaticResource Utility}"/>
               <Button Content="查找" Click="FindClicked" Style="{StaticResource Utility}"/>
+              <Button x:Name="ShowBulletin" Content="公告" Click="PaneClicked" Style="{StaticResource Utility}" ToolTip="本桌公告、书签与成员"/>
               <Button x:Name="SettingsToggle" Content="本桌设置" Click="SettingsClicked" Style="{StaticResource Utility}"/>
             </StackPanel>
             <StackPanel VerticalAlignment="Center">
@@ -628,16 +753,26 @@
                 <StackPanel Margin="0,3,0,20">
                   <TextBlock Text="{Binding TopicLabel}" Visibility="{Binding TopicVisibility}" Foreground="{StaticResource Mint}" Margin="0,0,0,10" TextTrimming="CharacterEllipsis"/>
                   <DockPanel>
+                      <Border DockPanel.Dock="Right" Visibility="{Binding Tag, RelativeSource={RelativeSource AncestorType=ItemsControl}}">
+                        <Button Content="传达决定…" Tag="{Binding Number}" Visibility="{Binding CanAnnounce}" Click="AnnounceClicked"
+                                Padding="8,0" Height="23" FontSize="12" Margin="5,0,0,0" ToolTip="只预览这条决定，已回应的席位不会重复收到"/>
+                      </Border>
                     <Button DockPanel.Dock="Right" Content="成员" Tag="{Binding Number}" Visibility="{Binding CanMember}" Click="PostMemberClicked" Padding="8,0" Height="23" FontSize="12" Margin="5,0,0,0"/>
+                    <Button DockPanel.Dock="Right" Content="{Binding MeetingLink}" Tag="{Binding ShortPeer}" Visibility="{Binding CanVisitMeeting}" Click="VisitMeetingClicked" Padding="8,0" Height="23" FontSize="12" Margin="5,0,0,0"/>
                     <Button DockPanel.Dock="Right" Content="更正" Tag="{Binding Number}" Visibility="{Binding CanCorrect}" Click="CorrectClicked" Padding="8,0" Height="23" FontSize="12" Margin="5,0,0,0" ToolTip="起草一条引用原话的更正，已送达的内容会保留"/>
                     <Border DockPanel.Dock="Right" Visibility="{Binding Tag, RelativeSource={RelativeSource AncestorType=ItemsControl}}">
-                      <Button Content="引用" Tag="{Binding Number}" Visibility="{Binding CanQuote}" Click="QuoteClicked" Padding="8,0" Height="23" FontSize="12" ToolTip="可选多条原话，再点一次取消。切换到议题会保留选择。"/>
+                      <StackPanel Orientation="Horizontal">
+                        <Button Content="引用" Tag="{Binding Number}" Visibility="{Binding CanQuote}" Click="QuoteClicked" Padding="6,0" Height="23" FontSize="12" ToolTip="可选多条原话，再点一次取消。切换到议题会保留选择。"/>
+                        <Button Content="书签" Tag="{Binding Number}" Visibility="{Binding CanQuote}" Click="BookmarkClicked" Padding="6,0" Height="23" FontSize="12" Margin="4,0,0,0" ToolTip="加入或移出本桌书签，本次打开期间保留"/>
+                      </StackPanel>
                     </Border>
                     <WrapPanel>
                       <TextBlock Text="{Binding Heading}" FontWeight="SemiBold" Foreground="{Binding Color}" TextWrapping="Wrap" Margin="0,0,12,0"/>
                       <TextBlock Text="{Binding TimeLabel}" Foreground="{StaticResource Muted}" FontSize="12"/>
                     </WrapPanel>
                   </DockPanel>
+                  <TextBlock Text="{Binding CommandNotice}" Visibility="{Binding CommandNoticeVisibility}"
+                             TextWrapping="Wrap" Foreground="SandyBrown" Margin="0,7,0,0"/>
                   <DockPanel x:Name="Instruction" Visibility="Collapsed" Margin="0,7,0,0" LastChildFill="False">
                     <ToggleButton x:Name="ShowInstruction" DockPanel.Dock="Right" Foreground="{StaticResource Mint}" Cursor="Hand"
                                   Margin="12,0,0,0" IsChecked="False">
@@ -657,7 +792,9 @@
                   </DockPanel>
                   <local:MessageBody x:Name="FullBody" TextElement.FontSize="14" Margin="0,7,0,0"
                                      PlainText="{Binding PlainText,Mode=OneWay}" Text="{Binding Text,Mode=OneWay}"/>
+                  <ContentControl x:Name="PostAction" Loaded="PostActionLoaded" DataContextChanged="PostActionChanged" HorizontalContentAlignment="Stretch"/>
                   <ItemsControl ItemsSource="{Binding Commands}" ItemTemplate="{StaticResource DirectiveCard}"/>
+                  <ItemsControl ItemsSource="{Binding Outcomes}" ItemTemplate="{StaticResource PlanOutcome}"/>
                 </StackPanel>
                 <DataTemplate.Triggers>
                   <DataTrigger Binding="{Binding IsInstruction}" Value="True">
@@ -774,8 +911,22 @@
           </ScrollViewer>
         </DockPanel>
       </Border>
-      <Border x:Name="ComposerFrame" Grid.Column="1" Grid.Row="2" Background="#1B2127" Padding="22,14,22,19">
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <Border x:Name="ComposerFrame" Grid.Column="1" Grid.Row="2" Background="#1B2127" Padding="14,0,14,12"
+              BorderThickness="0,1,0,0" BorderBrush="{StaticResource Stroke}">
+        <DockPanel>
+        <Thumb x:Name="ComposerGrip" DockPanel.Dock="Top" Cursor="SizeNS" Height="12" Focusable="False"
+               AutomationProperties.Name="拖动调整输入框高度" ToolTip="上下拖动调整高度，双击恢复自动高度">
+          <Thumb.Template>
+            <ControlTemplate TargetType="Thumb">
+              <Grid Background="Transparent"><Border x:Name="GripLine" Width="44" Height="2" Background="#536370"/></Grid>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="GripLine" Property="Background" Value="{StaticResource Mint}"/></Trigger>
+                <Trigger Property="IsDragging" Value="True"><Setter TargetName="GripLine" Property="Background" Value="{StaticResource Mint}"/></Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Thumb.Template>
+        </Thumb>
+        <ScrollViewer x:Name="ComposerScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
           <TextBlock x:Name="Status" Margin="0,0,0,10" Foreground="#EDBB82" TextWrapping="Wrap" MaxHeight="88"
                      ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}">
@@ -812,6 +963,15 @@
             <TextBlock x:Name="NameNote" TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="13"/>
           </StackPanel>
           <StackPanel x:Name="Composer">
+            <DockPanel x:Name="WritingTools" Margin="0,0,0,6">
+              <Button x:Name="ExpandEditor" Content="⛶  全屏" DockPanel.Dock="Right" Click="ExpandClicked" ToolTip="全屏编辑  Ctrl+Shift+E"
+                      AutomationProperties.Name="切换全屏编辑" Style="{DynamicResource RoundToolbarButton}" Height="25" Padding="8,0"/>
+              <TextBlock x:Name="WritingCount" DockPanel.Dock="Right" FontSize="12" Foreground="{StaticResource Muted}" Margin="6,0,8,0"/>
+              <Button x:Name="AtButton" Content="@  提及" Click="AtClicked" DockPanel.Dock="Left" Height="25" Padding="8,0" Margin="0,0,8,0" Style="{DynamicResource RoundToolbarButton}"/>
+              <TextBlock x:Name="WritingTip" Foreground="{StaticResource Muted}" FontSize="12" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+            </DockPanel>
+            <TextBlock x:Name="WorkDraftNotice" Visibility="Collapsed" Foreground="SandyBrown"
+                       TextWrapping="Wrap" FontSize="12" Margin="0,0,0,5"/>
             <StackPanel x:Name="ExecutionChannels" Visibility="Collapsed"/>
             <StackPanel x:Name="ExecuteBar" Visibility="Collapsed">
               <WrapPanel>
@@ -830,12 +990,14 @@
                 <TextBlock x:Name="ScopeReset" Text="换席时已重置范围、引用与审批，请核对本次任务设置。"
                          Visibility="Collapsed" TextWrapping="Wrap" Foreground="#EDBB82" Margin="0,0,0,7" FontSize="12"/>
               <Grid>
-                <TextBox x:Name="QuickInput" Height="58" MaxLength="1200" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"
+                <TextBox x:Name="QuickInput" MaxLength="1200" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top"
                          VerticalScrollBarVisibility="Auto" AutomationProperties.Name="执行指令" TextChanged="QuickInputChanged" PreviewKeyDown="QuickKeyDown"/>
                 <TextBlock x:Name="QuickPlaceholder" Margin="11,7,10,0" VerticalAlignment="Top" TextWrapping="Wrap"
                            Foreground="{StaticResource Muted}" IsHitTestVisible="False" Text="输入总目标先协商分工，或 @一席 直接下令"/>
               </Grid>
               <DockPanel Margin="0,9,0,0">
+                <Button DockPanel.Dock="Right" x:Name="QuickPlanLink" Style="{StaticResource Primary}" Margin="10,0,0,0"
+                        Content="打开协作计划" Click="OpenCooperation" Visibility="Collapsed"/>
                 <Button DockPanel.Dock="Right" x:Name="QuickPreview" Style="{StaticResource Primary}" Margin="10,0,0,0"
                         Content="预览分工" Click="QuickPreviewClicked" ToolTip="Ctrl + Enter　只生成预览，发送需另行确认"/>
                 <Button DockPanel.Dock="Left" x:Name="QuickOptions" Content="范围与引用" Click="QuickOptionsClicked" Padding="10,0" Margin="0,0,10,0"/>
@@ -852,13 +1014,13 @@
             <TextBlock x:Name="DraftWarning" Visibility="Collapsed" Margin="0,0,0,6" TextWrapping="Wrap"
                        Foreground="#EDBB82" FontSize="12"/>
             <Grid>
-            <TextBox x:Name="Draft" Height="84" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top" PreviewKeyDown="DraftKeyDown"
+            <TextBox x:Name="Draft" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top" PreviewKeyDown="DraftKeyDown"
                      MaxLength="3500" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="要讨论的问题" TextChanged="TextChanged"/>
             <TextBlock x:Name="DraftHint" IsHitTestVisible="False" Foreground="{StaticResource Muted}" Margin="12,9,12,0" VerticalAlignment="Top" TextWrapping="Wrap"/>
             </Grid>
             <TextBlock x:Name="SendNotice" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12"
                        Margin="0,8,0,0" Foreground="{StaticResource Muted}"/>
-            <DockPanel x:Name="SendBar" LastChildFill="False" Margin="0,13,0,0">
+            <WrapPanel x:Name="SendBar" Margin="0,9,0,0">
               <Button x:Name="TopicSend" DockPanel.Dock="Right" Content="发送" Style="{StaticResource Primary}"
                       Visibility="Collapsed" Click="SendTopicClicked" Margin="8,0,0,0"/>
               <Button x:Name="ChatHold" DockPanel.Dock="Right" Padding="0" Visibility="Collapsed"
@@ -873,6 +1035,8 @@
               </Button>
               <Button x:Name="Preview" DockPanel.Dock="Right" Content="预览" Style="{StaticResource Utility}" Click="PreviewClicked"
                       ToolTip="Ctrl + Enter　只生成预览，发送需另行确认"/>
+              <Button x:Name="Announce" DockPanel.Dock="Right" Content="传达决定…" Height="30" Padding="9,0" Margin="0,0,6,0"
+                      Visibility="Collapsed" Click="AnnounceClicked" ToolTip="按发言名单逐席传达，每席独立回应一次。先核对名单、决定与次数。"/>
               <Button x:Name="Inspect" DockPanel.Dock="Right" Content="查看投递" Click="InspectClicked" Margin="0,0,10,0"/>
               <Button x:Name="Recover" DockPanel.Dock="Right" Content="核对回执" Click="RecoverClicked" Margin="0,0,10,0"/>
               <Button x:Name="Stop" DockPanel.Dock="Right" Content="停止转发" Click="StopClicked" Margin="0,0,10,0"/>
@@ -888,12 +1052,13 @@
                 <Button x:Name="AgainCustom" Content="自定" Click="AgainCustomClicked" Height="30" Padding="9,0" Margin="6,0,0,0"
                         ToolTip="指定这次最多再发言几次"/>
               </StackPanel>
-              <TextBlock x:Name="Tip" Text="Ctrl + Enter 可先预览" Foreground="{StaticResource Muted}" FontSize="12"
+              <TextBlock x:Name="Tip" Text="Ctrl + Enter 可先预览" Foreground="{StaticResource Muted}" FontSize="12" Margin="7,0,0,0"
                          TextTrimming="CharacterEllipsis"/>
-            </DockPanel>
+            </WrapPanel>
           </StackPanel>
         </StackPanel>
         </ScrollViewer>
+        </DockPanel>
       </Border>
     </Grid>
     <local:RoundWorkPanel x:Name="WorkPanel" Grid.RowSpan="2" Visibility="Collapsed"/>
@@ -907,6 +1072,8 @@
           <DockPanel DockPanel.Dock="Bottom" LastChildFill="False" Margin="0,18,0,0">
             <Button DockPanel.Dock="Right" x:Name="Confirm" Click="ConfirmClicked" Style="{StaticResource Primary}"/>
             <Button DockPanel.Dock="Right" Content="返回" Click="CancelClicked" Margin="0,0,12,0"/>
+            <Button x:Name="MeetingSetup" Content="允许按需短会…" Visibility="Collapsed" Click="MeetingClicked"
+                    ToolTip="只在这次派发有效。选择可咨询的席位、额外次数和是否回传，再核对任务。"/>
             <StackPanel x:Name="MinuteNav" Visibility="Collapsed" Orientation="Horizontal">
               <ComboBox x:Name="MinuteSources" Width="176" DisplayMemberPath="Label" AutomationProperties.Name="纪要出处"/>
               <Button Content="回到原话" Click="MinuteJumpClicked" Margin="8,0,0,0"/>
@@ -927,4 +1094,5 @@
             ToolTip="查看本桌待审批操作。打开面板不会批准任何操作。"/>
     <local:ApprovalPanel x:Name="Approvals" Grid.RowSpan="3" Visibility="Collapsed"/>
   </Grid>
+  </DockPanel>
 </UserControl>

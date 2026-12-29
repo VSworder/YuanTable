@@ -9,7 +9,7 @@ import {check,CommandError} from './errors.mjs';
 const oid=/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const diffOptions=['--no-ext-diff','--no-textconv','--no-renames','--name-only','-z'];
-const cleanMessage='文件有未提交、未跟踪或已暂存的改动。请核对文件和提交范围，未修改暂存区。';
+const cleanMessage='工作区文件与 Git 索引不一致，请核对未提交的改动和换行设置。未修改暂存区。';
 const repoMessage='编辑权需要有初始提交的本机 Git 仓库根目录，请在「目标仓库」中选择实际代码仓。';
 const gitName=process.platform==='win32'?'git.exe':'git';
 
@@ -127,7 +127,7 @@ export function checkEditIndex(root,files) {
 function checkClean(root,files,base) {
   const exists=group(root,files);
   const specs=files.map(file=>':(literal,icase)'+file);
-  check(!staged(root,specs).length,cleanMessage);
+  check(!staged(root,specs).length,'所选文件已有暂存的改动，请先核对提交范围。未修改暂存区。');
   // Diff/status can skip files based on cached mtime or index flags. Require
   // ordinary stage-0 entries and compare the actual worktree blobs with them.
   const entries=git(root,['ls-files','-v','--stage','-z','--',...specs]).split('\0').filter(Boolean);
@@ -139,7 +139,7 @@ function checkClean(root,files,base) {
       check(!!(inspect(path.join(root,match[3])).mode & 0o100n)===(match[1]==='755'),cleanMessage);
     tracked.set(match[3],match[2]);
   }
-  check(exists.size===tracked.size,cleanMessage);
+  check(exists.size===tracked.size,'所选文件中有 Git 未跟踪的现有文件，请先核对。未修改暂存区。');
   const added=files.filter(f=>!tracked.has(f));
   if(added.length) check(git(root,['check-ignore','--',...added],{acceptOne:true})===null,
     '文件路径被 Git 忽略，无法核对交付。');
@@ -148,9 +148,18 @@ function checkClean(root,files,base) {
     check(attrs[i]!=='filter','文件使用自定义 Git 过滤器，不能自动核对。');
   if(tracked.size) {
     const names=[...tracked.keys()];
-    // No -w. Git applies the repo's normal line-ending rules to these bytes.
+    // hash-object applies clean conversions without loading the index. With
+    // autocrlf it can normalize CRLF already stored verbatim in an older blob.
     const hashes=git(root,['hash-object','--',...names]).trimEnd().split(/\r?\n/);
-    check(hashes.length===names.length && names.every((f,i)=>hashes[i]===tracked.get(f)),cleanMessage);
+    check(hashes.length===names.length,cleanMessage);
+    const mismatches=names.filter((f,i)=>hashes[i]!==tracked.get(f));
+    if(mismatches.length) {
+      // A clean diff alone may rely on cached timestamps. Also require
+      // byte-for-byte equality with every mismatched stage-0 blob.
+      const raw=git(root,['hash-object','--no-filters','--',...mismatches]).trimEnd().split(/\r?\n/);
+      check(raw.length===mismatches.length && mismatches.every((f,i)=>raw[i]===tracked.get(f)),cleanMessage);
+      check(!git(root,['diff',...diffOptions,'--',...mismatches.map(f=>':(literal)'+f)]),cleanMessage);
+    }
   }
   check(compareBase(root,base).head===base.head,'核对时有新的提交，请重试。');
 }

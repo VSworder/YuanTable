@@ -3,6 +3,10 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     ShutdownMode="OnExplicitShutdown">
   <Application.Resources>
+    <ResourceDictionary>
+    <ResourceDictionary.MergedDictionaries>
+      <ResourceDictionary Source="Themes/RoundTheme.xaml"/>
+    </ResourceDictionary.MergedDictionaries>
     <!-- Shared by the navigation rail and the workbench. Regenerate the ICO with tools/build-icon.ps1. -->
     <DrawingImage x:Key="YuanTableMark">
       <DrawingImage.Drawing>
@@ -93,7 +97,11 @@
                   </ControlTemplate>
                 </ToggleButton.Template>
               </ToggleButton>
-              <ContentPresenter Margin="11,0,28,0" IsHitTestVisible="False" VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}"/>
+              <ContentPresenter Margin="11,0,28,0" IsHitTestVisible="False" VerticalAlignment="Center"
+                  Content="{TemplateBinding SelectionBoxItem}"
+                  ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                  ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+                  ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"/>
               <Popup x:Name="PART_Popup" AllowsTransparency="True" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom">
                 <Border MinWidth="{TemplateBinding ActualWidth}" BorderThickness="1" BorderBrush="#52616A" Background="{StaticResource Panel}">
                   <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
@@ -107,5 +115,6 @@
         </Setter.Value>
       </Setter>
     </Style>
+    </ResourceDictionary>
   </Application.Resources>
 </Application>

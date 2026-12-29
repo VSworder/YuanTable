@@ -10,7 +10,7 @@ public partial class RoundView
     private RoundWorkPanel.WorkStatus[] workBoard=[];
     private void CloseWork()
     {
-        if(WorkOpen) WorkPanel.RememberDraft();
+        if(WorkOpen) {WorkPanel.RememberDraft();ScheduleWorkDraft();}
         WorkPanel.Visibility=Visibility.Collapsed;
         Buttons();
         FocusComposer();

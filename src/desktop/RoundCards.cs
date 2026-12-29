@@ -10,14 +10,93 @@ public partial class RoundView
     internal record CardOption(string Text,bool Recommended);
     internal record CardQuestion(string Title,bool Multiple,CardOption[] Options);
     private record CardResume(int Calls,string[] Names,bool Queue);
-    private record DiscussionCardState(string Id,string Kind,int Source,CardQuestion[] Questions,CardResume? Resume);
+    private record DiscussionCardState(string Id,string Kind,int Source,CardQuestion[] Questions,CardResume? Resume,
+        string[]? Recipients=null);
     private DiscussionCardState? activeDiscussionCard;
     private bool manualDecision;
+    private string? announcementToken;
+    private int announcementSource;
+    private (string? Table,int Number) preferredDecision;
+    private ContentControl? activeCardHost;
+    private readonly Dictionary<(string Desk,string Card,int Index),(int[] Picks,string Custom,bool Own)> cardInputs=[];
+
+    private CooperationWindow.DecisionSource[] PlanDecisions()
+    {
+        var posts=Feed.Items.Cast<Post>().Where(p=>!p.Private && !p.Withdrawn).ToArray();
+        var visible=posts.Select(p=>p.Number).ToHashSet();
+        return posts.Where(p=>p.CanAnnounce==Visibility.Visible && !string.IsNullOrWhiteSpace(p.Text))
+            .OrderByDescending(p=>preferredDecision==(peer,p.Number)).ThenByDescending(p=>p.Number)
+            .Select(p=>new CooperationWindow.DecisionSource(p.Number,p.Text) {
+                Sources=p.Sources?.Where(visible.Contains).ToArray()??[]
+            }).ToArray();
+    }
+
+    // The agenda is the upper bound. A repeated chair and a seat which has
+    // already answered this exact decision must never cost a second call.
+    private string[] AnnouncementOrder(int source,string[]? recipients=null)
+    {
+        var order=(recipients??OrderKeys(false)).Distinct();
+        if(source==0) return order.ToArray();
+        var posts=Feed.Items.Cast<Post>();
+        if(!posts.Any(p=>p.Number==source && p.CanAnnounce==Visibility.Visible))
+            throw new InvalidOperationException("未找到原决定，请重新打开本桌。");
+        var answered=posts.Where(p=>p.Kind=="decisionReply" && p.ReplyTo==source && !p.Withdrawn && !p.Private)
+            .Select(p=>p.Author);
+        return order.Except(answered).ToArray();
+    }
+
+    private async void AnnounceClicked(object sender,RoutedEventArgs e)
+    {
+        if(sender is not Button button || !Body.IsEnabled || busy || Active || pending || readOnly ||
+            peer==null || mode=="execute" || activeDiscussionCard!=null || edit!=null) return;
+        int source=button==Announce?0:button.Tag is int n && n>0?n:-1;
+        if(source<0) return;
+        if(source==0 && mode=="chat" && Draft.Text.Length>0) {
+            if(composerDraft.Editing!=null) return;
+            StageChat();
+            if(Draft.Text.Length>0) return;
+        }
+        await Run(()=>PreviewAnnouncement(source));
+    }
+
+    private async Task PreviewAnnouncement(int source,string[]? recipients=null)
+    {
+        var order=AnnouncementOrder(source,recipients);
+        if(order.Length==0) throw new InvalidOperationException("本次名单已全部回应这条决定。未再次发送。");
+        if(!int.TryParse(TotalLimit.Text,out int limit) || !int.TryParse(SeatLimit.Text,out int perSeat))
+            throw new InvalidOperationException("请在高级设置核对总次数和单席上限。");
+        bool resume=Continue.IsChecked==true;
+        int? continueId=resume?budget?.Id:null;
+        if(resume && (budget==null || limit!=budget.Limit || perSeat!=budget.PerSeat))
+            throw new InvalidOperationException("本轮次数已变化，请刷新。");
+        int remaining=limit-(resume?budget!.Used:0);
+        if(remaining<order.Length)
+            throw new InvalidOperationException($"传达决定需 {order.Length} 次，剩 {remaining} 次。请调整参与名单或另开一轮，未发送。");
+        var chat=source==0 && mode=="chat"?Unsent():null;
+        var text=source==0 && mode=="topic"?Draft.Text:null;
+        var data=await client!.SendAsync(new {op="round.preview",peer,announce=source,order,strategy="fixed",
+            text,chat,quotes=source==0?quotes.ToArray():[],limit,perSeat,continueId,
+            newChatRound=mode=="chat" && !resume,roundMinutes=resume?(int?)null:SelectedRoundMinutes});
+        PrepareDiscussion(data,null,false,source,recipients);
+    }
 
     private void UpdateDiscussionCard(bool enabled)
     {
         var card=activeDiscussionCard;
         bool visible=peer!=null && edit==null && !Active && !pending && (card!=null || manualDecision);
+        if(activeCardHost!=null) {
+            if(activeCardHost.Tag is not ValueTuple<string,string> key || key!=(peer,card?.Id)) {
+                activeCardHost.Content=null;
+                activeCardHost=null;
+            } else activeCardHost.IsEnabled=enabled && visible && !readOnly;
+        }
+        // Receiving or closing a card need not change the numbered messages.
+        // In that case WPF reuses the source row without raising Loaded again.
+        Feed.LayoutUpdated-=LocatePendingCard;
+        if(visible && card!=null && !readOnly && activeCardHost==null) {
+            LocatePendingCard(null,EventArgs.Empty);
+            if(activeCardHost==null) Feed.LayoutUpdated+=LocatePendingCard;
+        }
         DiscussionCard.Visibility=Shown(visible);
         if(!visible) return;
         DiscussionCard.IsEnabled=enabled;
@@ -28,7 +107,20 @@ public partial class RoundView
         Preview.IsEnabled=ChatHold.IsEnabled=MembersButton.IsEnabled=false;
         ChatMode.IsEnabled=TopicMode.IsEnabled=ExecuteMode.IsEnabled=false;
         PausedActions.Visibility=Visibility.Collapsed;
-        Tip.Text="先处理上方问题，讨论计时已暂停";
+        AgainBar.Visibility=Visibility.Collapsed;
+        Tip.Visibility=Visibility.Visible;
+        Tip.Text="先处理问题，讨论计时已暂停";
+    }
+
+    private void LocatePendingCard(object? sender,EventArgs e)
+    {
+        Feed.LayoutUpdated-=LocatePendingCard;
+        if(activeCardHost!=null || activeDiscussionCard is not { } card || peer==null || readOnly ||
+           card.Source<1 || card.Source>Feed.Items.Count ||
+           Feed.ItemContainerGenerator.ContainerFromIndex(card.Source-1) is not ContentPresenter row ||
+           VisualTreeHelper.GetChildrenCount(row)==0 || row.ContentTemplate!=Feed.ItemTemplate) return;
+        if(Feed.ItemTemplate.FindName("PostAction",row) is ContentControl {DataContext:Post p} host &&
+           p.Number==card.Source) RenderPostAction(host);
     }
 
     private void DiscussionCardClicked(object sender,RoutedEventArgs e)=>OpenDiscussionCard();
@@ -40,41 +132,74 @@ public partial class RoundView
             return;
         }
         if(readOnly) { JumpPost(card.Source); return; }
-        _=Run(()=>ShowDiscussionCard(card));
+        var table=peer;
+        Dispatcher.InvokeAsync(()=>{
+            if(table!=peer || card.Id!=activeDiscussionCard?.Id) return;
+            if(activeCardHost?.Content is Expander panel) {
+                panel.IsExpanded=true;
+                panel.UpdateLayout();
+                panel.BringIntoView(new Rect(0,0,panel.ActualWidth,40));
+                panel.Focus();
+            } else JumpPost(card.Source);
+        },System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    private async Task ShowDiscussionCard(DiscussionCardState card)
+    private void PostActionLoaded(object sender,RoutedEventArgs e)
     {
-        var table=peer;
-        var source=Feed.Items.Cast<Post>().FirstOrDefault(p=>p.Number==card.Source && !p.Private && !p.Withdrawn);
-        if(source==null) throw new InvalidOperationException("暂时无法核对提问来源，请重新打开本桌。");
-        bool ask=card.Kind=="ask",sending=false;
-        string? next=null;
-        State? accepted=null;
-        var body=new DockPanel {Margin=new Thickness(22)};
-        var area=SystemParameters.WorkArea;
-        var dialog=new Window {
-            Owner=Window.GetWindow(this),WindowStartupLocation=WindowStartupLocation.CenterOwner,
-            Width=Math.Min(680,area.Width-32),MaxHeight=Math.Min(820,area.Height-40),
-            SizeToContent=SizeToContent.Height,ShowInTaskbar=false,Title=deskTitle+" · "+(ask?"回答问题":"确认决定"),
-            Background=(Brush)FindResource("Panel"),Foreground=(Brush)FindResource("Ink"),
-            FontFamily=FontFamily,FontSize=14,Content=body
-        };
-        dialog.Closing+=(_,e)=>e.Cancel=sending;
+        var host=(ContentControl)sender;
+        if(host.Content==null) RenderPostAction(host);
+    }
+    private void PostActionChanged(object sender,DependencyPropertyChangedEventArgs e)=>RenderPostAction((ContentControl)sender);
+    private void RenderPostAction(ContentControl host)
+    {
+        host.Content=null;
+        host.Tag=null;
+        host.IsEnabled=true;
+        if(host==activeCardHost) activeCardHost=null;
+        if(peer==null || host.DataContext is not Post {Private:false,Withdrawn:false} source) return;
+        string table=peer;
+        if(source.CanAnnounce==Visibility.Visible) {
+            var line=new DockPanel {Margin=new Thickness(0,7,0,2)};
+            var start=new Button {Content="转入执行",Height=27,FontSize=12,Padding=new Thickness(9,0,9,0),
+                ToolTip="保留原草稿，只带入决定，不会自动派发。"};
+            start.SetBinding(IsEnabledProperty,new System.Windows.Data.Binding(nameof(IsEnabled)){Source=ExecuteMode});
+            start.SetBinding(VisibilityProperty,new System.Windows.Data.Binding(nameof(Tag)){Source=Feed});
+            start.Click+=async(_,_)=>{
+                if(table!=peer || !ExecuteMode.IsEnabled || !Body.IsEnabled || readOnly || Active || pending ||
+                   busy || edit!=null || activeDiscussionCard!=null || dispatchPaused ||
+                   !Feed.Items.Contains(source)) return;
+                await Run(()=>PrepareDecision(source.Number,source.Text));
+            };
+            DockPanel.SetDock(start,Dock.Right);
+            line.Children.Add(start);
+            line.Children.Add(new TextBlock {Text="已写入决定板",Foreground=(Brush)FindResource("Mint"),FontSize=12});
+            host.Content=line;
+            return;
+        }
+        if(activeDiscussionCard is not { } card || card.Source!=source.Number || readOnly || source.Author=="user") return;
+        activeCardHost=host;
+        host.Tag=(table,card.Id);
+        host.IsEnabled=!busy && !Active && !pending && client!=null;
+        host.Content=BuildDiscussionCard(card,source,table,host);
+    }
+
+    private Expander BuildDiscussionCard(DiscussionCardState card,Post source,string table,ContentControl host)
+    {
+        bool ask=card.Kind=="ask";
+        var body=new StackPanel {Margin=new Thickness(12,2,12,12)};
         TextBlock Line(string text,string color="Ink",double size=14)=>new() {
             Text=text,TextWrapping=TextWrapping.Wrap,FontSize=size,Foreground=(Brush)FindResource(color),
             Margin=new Thickness(0,3,0,5)
         };
-        var heading=Line($"#{source.Number}　{source.Speaker}　·　{(ask?"请你补充":"请你拍板")}","Mint",17);
-        DockPanel.SetDock(heading,Dock.Top);
-        body.Children.Add(heading);
+        var panel=new Expander {Header=Line($"#{source.Number}　{(ask?"请你回答":"请你拍板")} · 讨论计时暂停","Mint",14),
+            HorizontalContentAlignment=HorizontalAlignment.Stretch,IsExpanded=true,
+            Background=new SolidColorBrush(Color.FromRgb(26,43,46)),BorderBrush=(Brush)FindResource("Mint"),
+            BorderThickness=new Thickness(3,0,0,0),Foreground=(Brush)FindResource("Ink"),
+            Margin=new Thickness(0,10,0,0),Padding=new Thickness(8,5,8,5),Content=body};
         var footer=new StackPanel {Margin=new Thickness(0,12,0,0)};
-        DockPanel.SetDock(footer,Dock.Bottom);
-        body.Children.Add(footer);
         var form=new StackPanel();
-        body.Children.Add(new ScrollViewer {Content=form,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
-        form.Children.Add(new Expander {Header="展开提问原话",Content=Line(source.Text,"Muted",13),
-            Foreground=(Brush)FindResource("Ink"),HorizontalContentAlignment=HorizontalAlignment.Stretch});
+        body.Children.Add(form);
+        body.Children.Add(footer);
         var notice=Line(ask?"回答将记入本桌，后续按共享范围补收。不会写入决定板。":
             "将问题、选项和你的选择记入决定板。确认决定不会派发任务或批准操作。","Muted",13);
         var error=Line("");
@@ -93,7 +218,7 @@ public partial class RoundView
         var readers=new List<Func<object>>();
         foreach(var q in card.Questions) {
             int index=readers.Count+1;
-            string group=card.Id+"-"+index;
+            string group=Guid.NewGuid().ToString("N");
             var title=Line($"{index}. {q.Title}","Ink",16);
             title.Margin=new Thickness(0,14,8,6);
             form.Children.Add(title);
@@ -143,6 +268,20 @@ public partial class RoundView
                 custom.CaretIndex=custom.Text.Length;
             };
             form.Children.Add(custom);
+            var key=(table,card.Id,index);
+            if(cardInputs.TryGetValue(key,out var saved)) {
+                custom.Text=saved.Custom;
+                for(int i=0;i<picks.Count;i++) picks[i].IsChecked=saved.Picks.Contains(i);
+                if(own!=null) own.IsChecked=saved.Own;
+            }
+            void Store(object? sender,RoutedEventArgs e) {
+                if(table==peer && activeCardHost==host && activeDiscussionCard?.Id==card.Id)
+                    cardInputs[key]=(Enumerable.Range(0,picks.Count).Where(i=>picks[i].IsChecked==true).ToArray(),
+                        custom.Text,own?.IsChecked==true);
+            }
+            foreach(var pick in picks) { pick.Checked+=Store; pick.Unchecked+=Store; }
+            if(own!=null) own.Checked+=Store;
+            custom.TextChanged+=Store;
             readers.Add(()=>{
                 var selected=Enumerable.Range(0,picks.Count).Where(i=>picks[i].IsChecked==true).ToArray();
                 var text=own?.IsChecked==false?"":custom.Text.Trim();
@@ -150,35 +289,30 @@ public partial class RoundView
                 return new {picks=selected,custom=text};
             });
         }
-        void Finish(string? destination) { next=destination; dialog.Close(); }
-        async void Submit(bool skip,bool advance) {
-            if(sending || accepted!=null || activeDiscussionCard?.Id!=card.Id || peer!=table) return;
-            try {
-                var answers=skip?null:readers.Select(read=>read()).ToArray();
-                sending=true;
-                body.IsEnabled=false;
-                accepted=await Request(new {op="round.card",peer=table,cardId=card.Id,
-                    action=skip?"skip":"submit",answers,advance});
-            } catch(Exception e) {
-                error.Text=e.Message;
-                error.Visibility=Visibility.Visible;
-                return;
-            } finally {
-                sending=false;
-                body.IsEnabled=true;
+        void Submit(bool skip,bool advance) {
+            if(activeCardHost!=host || peer!=table || !Body.IsEnabled || busy || Active || pending || readOnly ||
+               edit!=null || activeDiscussionCard?.Id!=card.Id || !Feed.Items.Contains(source)) return;
+            if(advance && (dispatchPaused || card.Resume==null || activeDiscussionCard.Resume==null ||
+                Fingerprint(card.Resume)!=Fingerprint(activeDiscussionCard.Resume))) {
+                Status.Text="续聊范围已变化，请重新核对。";return;
             }
-            if(skip || ask) { Finish(null); return; }
-            actions.Children.Clear();
-            form.Children.Clear();
-            error.Visibility=Visibility.Collapsed;
-            heading.Text="已写入决定板";
-            form.Children.Add(Line(accepted.Posts.Last().Text));
-            notice.Text="转入执行只会准备可编辑的目标，发送前仍需核对。";
-            AddButton("返回闲聊",()=>Finish("chat"));
-            AddButton("继续讨论",()=>Finish("topic"));
-            AddButton("转入执行",()=>Finish("execute"),true);
+            _=Run(async()=>{
+                try {
+                    var answers=skip?null:readers.Select(read=>read()).ToArray();
+                    var accepted=await Request(new {op="round.card",peer=table,cardId=card.Id,
+                        action=skip?"skip":"submit",answers,advance});
+                    if(peer!=table || accepted.Peer!=table || client==null) return;
+                    for(int i=1;i<=readers.Count;i++) cardInputs.Remove((table,card.Id,i));
+                    Render(accepted,true);
+                    if(!accepted.Active) ConfigureAgenda(budget?.Paused!=null,true);
+                    FocusComposer();
+                } catch(Exception e) {
+                    error.Text=Status.Text=e.Message;
+                    error.Visibility=Visibility.Visible;
+                }
+            });
         }
-        AddButton("稍后处理",()=>Finish(null));
+        AddButton("稍后处理",()=>panel.IsExpanded=false);
         AddButton(ask?"跳过问题":"暂不决定，回到讨论",()=>Submit(true,false));
         AddButton(ask?"仅记录回答":"确认决定",()=>Submit(false,false),card.Resume==null);
         if(ask && card.Resume is { } resume) {
@@ -186,23 +320,27 @@ public partial class RoundView
                 (resume.Queue?" 原会话队列沿用原生权限，入队无法撤回。":"");
             AddButton("回答并继续",()=>Submit(false,true),true);
         }
-        dialog.ShowDialog();
-        if(accepted==null) return;
-        Render(accepted,true);
-        if(!accepted.Active) ConfigureAgenda(budget?.Paused!=null,true);
-        if(next=="execute") {
-            var result=accepted.Posts.Last();
-            await PrepareDecision(result.Number,result.Text);
-        } else if(next!=null) await ChangeModeAsync(next);
-        FocusComposer();
+        return panel;
     }
 
     private async Task PrepareDecision(int number,string text)
     {
+        var table=peer;
         await ChangeModeAsync("execute");
+        if(peer!=table || mode!="execute") return;
+        var decision=PlanDecisions().FirstOrDefault(d=>d.Number==number && d.Text==text);
+        if(decision==null) {
+            Status.Text="未能核对本桌决定，请回到决定板检查。未更改草稿。";
+            return;
+        }
+        preferredDecision=(peer,number);
+        if(planSummary!=null) {
+            Status.Text=$"本桌已有计划，已保留草稿。请打开「协作计划」查看，决定 #{number} 仍在决定板。";
+            return;
+        }
         ActivateQuickOrders();
         if(QuickLocked || QuickInput.Text.Length>0 || QuickReferencesSelected().Length>0) {
-            Status.Text="保留了当前执行草稿。清空后可从决定板重新带入目标。";
+            Status.Text=$"已保留当前执行草稿。可在「协作计划」的总目标旁选取决定 #{number}。";
             return;
         }
         // A leading @ inside a member proposal must never pick a recipient.
@@ -212,7 +350,7 @@ public partial class RoundView
             QuickInput.Text=$"落实决定 #{number}，请按所附决定拟定方案。";
             SelectReferences([number]);
         }
-        Status.Text=$"已带入决定 #{number}。可编辑目标并点名，或先协商分工。尚未派发。";
+        Status.Text=$"已带入决定 #{number}，尚未派发。也可在「协作计划」的总目标旁选取这条决定。";
         QuickInput.Focus();
     }
 }

@@ -14,7 +14,7 @@ public partial class RoundWorkPanel : UserControl
     internal record Ticket(string Id,string From,string To,string Goal,string Scope,string Acceptance,
         string Status,int Used,int Limit,int? Source,string? Note,string? Feedback,Delivery[] Versions);
     internal record Report(int Number,string Key,string Goal,string Scope,string Acceptance,string? Reply,
-        bool Pending,string? RequestId,string? Note=null);
+        bool Pending,string? RequestId,string? Note=null,string? CommandNotice=null);
     internal record Snapshot(string Mode,Decision[] Decisions,Ticket[] Requests,Report[] Reports);
     internal record WorkStatus(int Number,string Label,string State,string Activity,string Output,string[] Files,
         string[] GitFiles,string[] Commits,string[] Waiting,string[] Incoming,string[] Delivered,bool Cycle)
@@ -87,6 +87,11 @@ public partial class RoundWorkPanel : UserControl
 
     internal void RememberDraft()
     {
+        CaptureForm();
+        drafting=false;
+    }
+    private void CaptureForm()
+    {
         if(ticket is { } current && !viewOnly) {
             var key=KeyOf(current);
             if(Feedback.Text.Length+Destination.Text.Length>0) ticketDrafts[key]=(Feedback.Text,Destination.Text);
@@ -98,7 +103,6 @@ public partial class RoundWorkPanel : UserControl
             else dispatchDrafts.Remove(key);
         }
         if(!drafting) return;
-        drafting=false;
         var selected=SourceSection.Visibility==Visibility.Visible?
             SelectedSources().Select(p=>p.Number).ToArray():Array.Empty<int>();
         var draft=new Draft((FromSeat.SelectedItem as Seat)?.Key,(ToSeat.SelectedItem as Seat)?.Key,
@@ -155,7 +159,8 @@ public partial class RoundWorkPanel : UserControl
         _=>"状态待核对"
     };
     private RoundView.Execution? PendingReport(Report r)=>executions.FirstOrDefault(x=>x.InputNumber==r.Number && x.Key==r.Key);
-    private string Result(Report r)=>PendingReport(r)?.Status??(r.Pending?"待核对":string.IsNullOrEmpty(r.Reply)?"无确认答复":"已回复");
+    private string Result(Report r)=>PendingReport(r)?.Status??(r.Pending?"待核对":string.IsNullOrEmpty(r.Reply)?"无确认答复":
+        string.IsNullOrEmpty(r.CommandNotice)?"已回复":"已回复 · 命令提示");
     private string TicketStage(Ticket r)
     {
         if(executions.FirstOrDefault(x=>x.RequestId==r.Id) is { } job) return job.Status;
@@ -443,6 +448,7 @@ public partial class RoundWorkPanel : UserControl
             foreach(var number in d.Sources) yield return Origin(number);
         } else if(item is Report r) {
             yield return new("执行目标",r.Goal,r.Number);
+            if(!string.IsNullOrEmpty(r.CommandNotice)) yield return new("命令提示",r.CommandNotice);
             yield return new("执行席回报",r.Reply??PendingReport(r)?.Phase??(r.Pending?"回到圆桌核对回执。":"暂未取得确认答复。"),
                 PlainText:r.Reply==null);
             if(!string.IsNullOrWhiteSpace(r.Note)) yield return new("执行记录",r.Note);
